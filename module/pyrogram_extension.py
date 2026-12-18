@@ -6,17 +6,18 @@ import os
 import secrets
 import struct
 import time
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime
 from functools import wraps
-from io import BytesIO, StringIO
+from io import BytesIO
 from mimetypes import MimeTypes
+from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 import pyrogram
 from loguru import logger
 from pyrogram import enums, parser, types, utils
-from pyrogram.client import Cache
 from pyrogram.enums import MessageEntityType
 from pyrogram.file_id import (
     FILE_REFERENCE_FLAG,
@@ -26,7 +27,6 @@ from pyrogram.file_id import (
     b64_decode,
     rle_decode,
 )
-from pyrogram.mime_types import mime_types
 
 from module.app import (
     Application,
@@ -49,13 +49,24 @@ from utils.format import (
 from utils.meta_data import MetaData
 
 _mimetypes = MimeTypes()
-_mimetypes.readfp(StringIO(mime_types))
-_download_cache = Cache(1024 * 1024 * 1024)
+with (Path(pyrogram.__file__).parent / "mime_types.txt").open(encoding="utf-8") as _mime_types_file:
+    _mimetypes.readfp(_mime_types_file)
+# (chat_id, message_id) -> DownloadStatus，按条目数限制的 LRU 缓存
+_DOWNLOAD_CACHE_MAX_SIZE = 100_000
+_download_cache: "OrderedDict[Tuple[int, int], DownloadStatus]" = OrderedDict()
 
 
 def reset_download_cache():
     """Reset download cache"""
-    _download_cache.store.clear()
+    _download_cache.clear()
+
+
+def _cache_download_status(key: Tuple[int, int], status: DownloadStatus) -> None:
+    """Record download status in the bounded LRU cache"""
+    _download_cache[key] = status
+    _download_cache.move_to_end(key)
+    while len(_download_cache) > _DOWNLOAD_CACHE_MAX_SIZE:
+        _download_cache.popitem(last=False)
 
 
 def _guess_mime_type(filename: str) -> Optional[str]:
@@ -991,14 +1002,15 @@ def record_download_status(func):
         file_formats: dict,
         node: TaskNode,
     ):
-        if _download_cache[(node.chat_id, message.id)] is DownloadStatus.Downloading:
+        cache_key = (node.chat_id, message.id)
+        if _download_cache.get(cache_key) is DownloadStatus.Downloading:
             return DownloadStatus.Downloading, None
 
-        _download_cache[(node.chat_id, message.id)] = DownloadStatus.Downloading
+        _cache_download_status(cache_key, DownloadStatus.Downloading)
 
         status, file_name = await func(client, message, media_types, file_formats, node)
 
-        _download_cache[(node.chat_id, message.id)] = status
+        _cache_download_status(cache_key, status)
 
         return status, file_name
 
@@ -1423,16 +1435,8 @@ async def update_upload_stat(
 class HookSession(pyrogram.session.Session):
     """Hook Session"""
 
-    def start_timeout(self: pyrogram.session.Session, start_timeout: int):
-        """
-        Set the start timeout for the session.
-
-        Args:
-            start_timeout (int): The start timeout value in seconds.
-
-        Returns:
-            None
-        """
+    def __init__(self, *args, start_timeout: int = 60, **kwargs):
+        super().__init__(*args, **kwargs)
         self.START_TIMEOUT = start_timeout
 
 
@@ -1458,6 +1462,9 @@ class HookClient(pyrogram.Client):
         """
         Connects the client to the server.
 
+        Mirrors upstream ``Client.connect()`` but injects ``start_timeout``
+        into the main session and uses :class:`HookSession`.
+
         Returns:
             bool: True if the client successfully
                 connects to the server, False otherwise.
@@ -1471,50 +1478,30 @@ class HookClient(pyrogram.Client):
 
         await self.load_session()
 
+        server_address = await self.storage.server_address()
+        if server_address is None:
+            raise ValueError("The session storage holds no server address")
+
         self.session = HookSession(
             self,
             await self.storage.dc_id(),
+            server_address,
+            await self.storage.port(),
             await self.storage.auth_key(),
             await self.storage.test_mode(),
+            start_timeout=self.START_TIME_OUT,
         )
-        self.session.start_timeout(self.START_TIME_OUT)
 
         await self.session.start()
 
         self.is_connected = True
 
+        is_ipv6_session: bool = ":" in server_address
+
+        if (self.ipv6 and not is_ipv6_session) or (not self.ipv6 and is_ipv6_session):
+            await self.set_dc(dc_id=await self.storage.dc_id())
+
         return bool(await self.storage.user_id())
-
-    async def start(self):
-        """
-        Starts the client by performing necessary initialization steps.
-
-        Returns:
-            The initialized client instance.
-        """
-        is_authorized = await self.connect()
-
-        try:
-            if not is_authorized:
-                await self.authorize()
-
-            if not await self.storage.is_bot() and self.takeout:
-                self.takeout_id = (
-                    await self.invoke(
-                        pyrogram.raw.functions.account.InitTakeoutSession()
-                    )
-                ).id
-                logger.warning(f"Takeout session {self.takeout_id} initiated")
-
-            await self.invoke(pyrogram.raw.functions.updates.GetState())
-        except (Exception, KeyboardInterrupt):
-            await self.disconnect()
-            raise
-        else:
-            self.me = await self.get_me()
-            await self.initialize()
-
-            return self
 
 
 # pylint: disable=R0914,R0913
