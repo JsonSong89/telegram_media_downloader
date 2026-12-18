@@ -6,7 +6,7 @@ description: telegram_media_downloader 的 Pyrogram 实现备忘：消息链接�
 # Pyrogram 实现备忘（telegram_media_downloader）
 
 本 skill 只记录本仓库 Pyrogram 相关实现的位置、易踩坑点与待优化 hack。
-改动前先对照 `doc/功能优化.md` 总览与 `doc/升级与技术债.md`；当前依赖 `tangyoha/pyrogram`（Pyrofork v2.1.22 / Layer 184 fork）。
+改动前先对照 `doc/功能优化.md` 总览与 `doc/升级与技术债.md`；当前依赖 `Kurigram 2.2.28`（Pyrofork 现名，原 `tangyoha/pyrogram` fork 的上游），代码层 HookClient 尚未适配。
 
 ## 1. 消息链接解析
 

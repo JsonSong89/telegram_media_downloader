@@ -34,28 +34,30 @@
 
 | 页面 | 主要接口（草案） | 数据来源 |
 |---|---|---|
-| 仪表盘/概览 | 总速度、队列长度、任务状态计数、限速横幅状态 | `download_stat` + SQLite `tasks` |
-| 下载队列/任务 | 列表/分页/暂停/恢复/取消/重试/删除/动态并发 | SQLite `tasks` |
-| 下载历史/归档 | 按状态/频道/关键词分页查询、单条/批量重试、移除指纹 | SQLite `download_history` / `media_fingerprints` |
+| 仪表盘/概览 | 总速度、队列长度、任务状态计数、限速横幅状态 | `download_stat` + MySQL `tasks` |
+| 下载队列/任务 | 列表/分页/暂停/恢复/取消/重试/删除/动态并发 | MySQL `tasks` |
+| 下载历史/归档 | 按状态/频道/关键词分页查询、单条/批量重试、移除指纹 | MySQL `download_history` / `media_fingerprints` |
 | 频道与配置 | 读/写配置项（脱敏）、启停、语言、过滤规则 | `Application` 配置层（注意与 `data.yaml` 兼容） |
-| 资源包（P1 后） | 包列表/筛选/补扫/提交下载、频道扫描进度、关键词规则 | SQLite 索引表 + 扫描器 |
+| 资源包（P1 后） | 包列表/筛选/补扫/提交下载、频道扫描进度、关键词规则 | MySQL 索引表 + 扫描器 |
 | 实时状态/日志 | SSE 或轮询：速度、进度、日志尾部、限速/冷却状态 | `download_stat` + 日志缓冲 |
 | 登录 | 登录/登出、会话保持、可选 2FA/口令哈希 | 配置 `web_login_secret`（改造后） |
 
 设计原则：
 
-- 后端先提供稳定 JSON API（不把业务逻辑塞进模板），前端（无论 A/B）只消费 API
-- 所有写操作要幂等/可重试，状态以 SQLite 为准，内存态只做实时指标缓存
+- 后端先提供稳定 JSON API（不把业务逻辑塞进模板），前端（React SPA）只消费 API
+- 所有写操作要幂等/可重试，状态以 MySQL 为准，内存态只做实时指标缓存
 - 新增接口统一 `@login_required`，写接口加 CSRF 或同源校验
 
-## 4. 前端形态 A/B（待确认）
+## 4. 前端形态（已定：React + Vite SPA）
 
-- 选项 A：保持 Flask + 原生 JS 重写（轻量，无 Node 构建链，参考 Hermes/Dragon-son）
-- 选项 B：React + Vite + TS SPA（体验最好，需要引入 Node 构建，参考 bohe-bike；
-  注意「暂缓 Node 重写」只针对后端，前端构建链需单独确认）
+**决策（2026-12-18）：选 B —— React + Vite + TypeScript SPA**（参考 bohe-bike）。
 
-决策时机：Flask 3 升级（1B）完成后再定；选 B 时 `module/web.py` 仅保留 JSON API 与静态托管，
-前端独立构建产物放 `module/static/` 或独立目录。
+- 后端：`module/web.py` 只保留 **JSON API** + 静态资源托管（不再渲染业务模板；登录页可保留极简入口）
+- 前端：独立目录（如 `web/`）用 Vite + React + TS 构建，产物输出到 Flask 静态目录或独立发布；
+  本机 Node 已可用（v26.13.1），构建链只在开发/打包阶段需要
+- 注意：「暂缓 Node 重写」只针对后端（不重写下载/Bot 核心），前端构建链不影响该决策
+- 实施时机：Flask 3 升级（1B）完成、MySQL 数据层 API 就绪后开始
+- 可复用参考：bohe-bike 的主题/页面结构、Hermes 的交互细节（暂停/恢复/重试/搜索/无限滚动）
 
 ## 5. 安全加固（与 Flask 3 升级同批，P1）
 
@@ -67,7 +69,7 @@
 
 ## 6. 待定
 
-- [ ] 前端形态 A/B（见 §4）
+- [x] 前端形态 → **React + Vite SPA**（见 §4）
 - [ ] 登录/会话安全方案（见 §5）
 - [ ] 是否加 SSE 实时日志（以及断线重连/多客户端开销）
 - [ ] 动态并发（核心 2.13）由 Web 还是配置/命令控制
@@ -76,12 +78,13 @@
 ## 7. 依赖与实施顺序
 
 1. 1B：Flask/Werkzeug/flask-login 升到兼容 Python 3.15 的版本 + 安全项 §5
-2. 2.0：SQLite 数据层（tasks/history/fingerprints）提供查询接口
+2. 2.0：MySQL 数据层（单库：tasks/history/fingerprints）提供查询接口
 3. 3.1：信息架构 + API 清单定稿（本文 §3）
-4. 3.2：前端形态决策（A/B）
+4. 3.2：搭建 `web/`（Vite + React + TS）骨架与登录/鉴权对接
 5. 3.3：按页面分批实现（先队列/历史/状态，再配置/资源包/SSE）
 
 ## 8. 变更记录
 
 - 2026-12-18：从 `doc/功能优化.md` 拆出（原 §5 Web 控制台强化）；补充现状路由/安全核对、
   API 清单草案与依赖顺序。
+- 2026-12-18：按决策更新——前端定为 **React + Vite SPA**；数据源由 SQLite 改为 MySQL。
