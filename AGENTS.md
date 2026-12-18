@@ -15,14 +15,16 @@
 
 ## 关键依赖（必读）
 
-- MTProto 库：`tangyoha/pyrogram` 的 `patch` 分支（`requirements.txt` 里直接指向 GitHub 归档 zip）。
-  - `patch` = 社区 fork **Pyrofork** 的 `0cda4f9`（v2.1.22，TL Layer 184，2024-07-08）
+- MTProto 库：**Kurigram 2.2.28**（Pyrofork 现名，`requirements.txt` 已锁 `Kurigram==2.2.28`）。
+  - 旧依赖 `tangyoha/pyrogram` 的 `patch` 分支 = Pyrofork `0cda4f9`（v2.1.22，TL Layer 184，2024-07-08）
     + tangyoha 的 2 个补丁（`5adb993 fix: get session`、`51a100c fix: can not use proxy`）
   - 上游原版 `pyrogram/pyrogram` 已归档（最后代码提交 2023-04-30，v2.0.106）
-  - Pyrofork 现名 **Kurigram**（`KurimuzonAkuma/pyrogram`），活跃，当前 v2.2.28 / Layer 237 /
-    `requires-python >= 3.10`；tangyoha fork 的两个补丁上游均已覆盖（详见 `doc/升级与技术债.md`）
-- 其他运行时依赖偏老：`PyYAML 5.3.1`、`flask 2.2.2`、`Werkzeug 2.2.2`、`loguru 0.6.0`、
-  `rich 12.5.1`、`ply 3.11`、`ruamel.yaml 0.17.21`、`PyTgCrypto 1.2.6`、`pycryptodome 3.18.0`
+  - tangyoha fork 的两个补丁 Kurigram 上游均已覆盖（详见 `doc/功能优化.md` §6）；
+    **代码层 `HookClient` 尚未适配 Kurigram**（升级后 connect/start 覆写、Cache import 待改）
+  - `PyTgCrypto` 在 PyPI 无 cp315 wheel/sdist，`requirements.txt` 锁到源码提交 v1.2.12
+  - 本机已有 `.venv`（Python 3.15.3，已装 runtime 依赖）；dev-requirements 尚未升级/安装
+- 其他运行时依赖仍偏老（待 §7 升级）：`PyYAML 5.3.1`、`flask 2.2.2`、`Werkzeug 2.2.2`、`loguru 0.6.0`、
+  `rich 12.5.1`、`ply 3.11`、`ruamel.yaml 0.17.21`、`pycryptodome 3.18.0`；`PyTgCrypto` 已升到 1.2.12（源码构建）
 - 本机：`python3` = 3.15.3（uv 管理，`/root/.local/bin/python3`）；系统 `/usr/bin/python3` 仍为 3.11.2；`uv` 0.14.0 在 `/root/.local/bin/uv`
 
 ## 目录结构

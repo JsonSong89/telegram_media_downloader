@@ -1,9 +1,9 @@
-#https://github.com/tangyoha/pyrogram/archive/refs/tags/v2.0.69.zip
-https://github.com/tangyoha/pyrogram/archive/refs/heads/patch.zip
-#https://github.com/tangyoha/pyrogram/archive/refs/heads/master_v2.0.69_1.zip
+# 锁版本：Kurigram（Pyrofork 现名，tangyoha fork 的上游）
+Kurigram==2.2.28
 PyYAML==5.3.1
 rich==12.5.1
-PyTgCrypto==1.2.6
+# PyPI 仅发布到 cp314 wheel、无 sdist；Python 3.15 需从源码构建，锁到 v1.2.12 提交
+pytgcrypto @ git+https://github.com/TelegramPlayGround/pyrogram-tgcrypto@67bc86b0d34e66880c86b60110b9067cb3a6354a
 loguru==0.6.0
 # aligo==5.4.0
 Werkzeug==2.2.2
