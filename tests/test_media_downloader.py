@@ -997,6 +997,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
 
     @mock.patch("media_downloader.HookClient", new=MockClient)
     @mock.patch("media_downloader.RETRY_TIME_OUT", new=1)
+    @mock.patch("media_downloader.RETRY_BACKOFF_BASE", new=0)
     @mock.patch("media_downloader.logger")
     def test_main_with_bot(self, mock_logger):
         rest_app(MOCK_CONF)

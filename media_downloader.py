@@ -63,6 +63,7 @@ app = Application(CONFIG_NAME, DATA_FILE_NAME, APPLICATION_NAME)
 
 queue: asyncio.Queue = asyncio.Queue()
 RETRY_TIME_OUT = 3
+RETRY_BACKOFF_BASE = 10
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
@@ -92,7 +93,13 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
             f"{download_size}, {_t('actual')}: "
             f"{media_size}, {_t('file name')}: {ui_file_name}"
         )
-        os.remove(download_path)
+        backup_path = download_path + ".bak"
+        try:
+            os.replace(download_path, backup_path)
+            logger.warning(f"{_t('Media downloaded with wrong size')} -> backup: {backup_path}")
+        except OSError:
+            if os.path.exists(download_path):
+                os.remove(download_path)
         raise pyrogram.errors.exceptions.bad_request_400.BadRequest()
 
 
@@ -717,6 +724,16 @@ async def download_media(
             node.flood_wait = True
             logger.warning("Message[{}]: FlowWait {}", message.id, wait_err.value)
             _check_timeout(retry, message.id)
+        except OSError as os_err:
+            backoff = min(RETRY_BACKOFF_BASE * (2**retry), 40)
+            logger.warning(
+                f"Message[{message.id}] OSError: {os_err}, retry after {backoff}s"
+            )
+            await asyncio.sleep(backoff)
+            if _check_timeout(retry, message.id):
+                logger.error(
+                    f"Message[{message.id}]: OSError retry exhausted, download skipped."
+                )
         except TypeError:
             # pylint: disable = C0301
             logger.warning(
@@ -927,7 +944,7 @@ def main():
         proxy=app.proxy,
         workdir=app.session_file_path,
         start_timeout=app.start_timeout,
-        no_updates=True,
+        no_updates=False,
     )
     try:
         app.pre_run()

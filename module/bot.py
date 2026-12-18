@@ -27,6 +27,7 @@ from module.database import DatabaseError, get_database
 from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
+from module.notify import register_callback
 from module.task_store import (
     next_task_key,
     task_node_to_payload,
@@ -256,6 +257,13 @@ class DownloadBot:
         self.client = client
         self.add_download_task = add_download_task
         self.download_chat_task = download_chat_task
+        try:
+            self.client.add_handler(
+                MessageHandler(listen_forward_event_handler)
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"注册 listen_forward 事件处理器失败: {e}")
+        register_callback(_tg_notify_callback)
 
         # load config
         if os.path.exists(self.config_path):
@@ -736,6 +744,30 @@ async def set_add_advertisement(
         return
 
 
+def compute_caption_span(caption: str, filter_str: str):
+    """Pure helper: locate filter_str in caption using UTF-16 entity offsets."""
+    raw_filter_str = pyrogram.parser.utils.add_surrogates(filter_str or "")
+    raw_caption_str = pyrogram.parser.utils.add_surrogates(caption or "")
+    idx = raw_caption_str.find(raw_filter_str)
+    return idx, idx + get_utf16_length(filter_str or "")
+
+
+def select_caption_entities(entities, start_offset: int, end_offset: int):
+    """Pure helper: select caption entities overlapping [start_offset, end_offset)."""
+    selected = []
+    for entity in entities or []:
+        cur_start_offset = entity.offset
+        cur_end_offset = entity.offset + entity.length
+        if (
+            (cur_start_offset >= start_offset and cur_end_offset <= end_offset)
+            or (cur_start_offset < start_offset and cur_end_offset > start_offset)
+            or (cur_start_offset < end_offset and cur_end_offset > end_offset)
+        ):
+            selected.append(entity)
+    selected.sort(key=lambda x: x.offset)
+    return selected
+
+
 class MessageProcessor:
     """Helper class for processing message captions and entities."""
 
@@ -753,28 +785,11 @@ class MessageProcessor:
     # pylint: disable = R0916
     def process_entities(self):
         """Process and filter message entities."""
-        for entity in self.raw_message.caption_entities:
-            cur_start_offset = entity.offset
-            cur_end_offset = entity.offset + entity.length
-
-            # Check if entity should be included
-            if (
-                (
-                    cur_start_offset >= self.start_offset
-                    and cur_end_offset <= self.end_offset
-                )
-                or (
-                    cur_start_offset < self.start_offset
-                    and cur_end_offset > self.start_offset
-                )
-                or (
-                    cur_start_offset < self.end_offset
-                    and cur_end_offset > self.end_offset
-                )
-            ):
-                self.filtered_entities.append(entity)
-
-        self.filtered_entities.sort(key=lambda x: x.offset)
+        self.filtered_entities = select_caption_entities(
+            self.raw_message.caption_entities,
+            self.start_offset,
+            self.end_offset,
+        )
 
     def get_total_span(self):
         """Calculate the total span for text extraction."""
@@ -789,10 +804,13 @@ class MessageProcessor:
 
     def extract_text(self, total_span):
         """Extract and process text with adjusted entity offsets."""
+        from copy import deepcopy  # pylint: disable=import-outside-toplevel
+
         text = self.raw_caption[total_span[0] : total_span[1]]
-        for entity in self.filtered_entities:
+        entities = deepcopy(self.filtered_entities)
+        for entity in entities:
             entity.offset -= total_span[0]
-        return pyrogram.parser.Parser.unparse(text, self.filtered_entities, True)
+        return pyrogram.parser.Parser.unparse(text, entities, True)
 
 
 async def proc_replace_advertisement(mesage_link: str, filter_str: str):
@@ -1402,6 +1420,7 @@ async def check_new_messages(
                 else:
                     await _bot.add_download_task(message, node)
                 last_message_id = message.id
+                node.last_forward_message_id = last_message_id
     except Exception as e:
         logger.exception(f"Error checking new messages in chat {chat_id}: {e}")
 
@@ -1413,24 +1432,57 @@ async def start_message_monitor():
     Starts monitoring all chats that need to be forwarded.
     Runs every 60 seconds to check for new messages.
     """
-    last_message_ids = {}  # 存储每个聊天的最后处理的消息ID
-
     while _bot.is_running:
         try:
             for chat_id, node in _bot.listen_forward_chat.items():
                 if not node.is_running:
                     continue
 
-                last_id = last_message_ids.get(chat_id, 0)
                 new_last_id = await check_new_messages(
-                    _bot.client, chat_id, node, last_id
+                    _bot.client, chat_id, node, node.last_forward_message_id
                 )
-                last_message_ids[chat_id] = new_last_id
+                node.last_forward_message_id = new_last_id
 
         except Exception as e:
             logger.exception(f"Error in message monitor: {e}")
 
         await asyncio.sleep(60)  # 每60秒检查一次
+
+
+async def listen_forward_event_handler(
+    client: pyrogram.Client, message: pyrogram.types.Message
+):
+    """Event-driven listen_forward: immediately process new messages."""
+    chat_id = message.chat.id if message.chat else None
+    node = _bot.listen_forward_chat.get(chat_id)
+    if not node or not node.is_running:
+        return
+    if node.last_forward_message_id == 0:
+        node.last_forward_message_id = message.id
+        return
+    if message.id <= node.last_forward_message_id:
+        return
+    node.last_forward_message_id = message.id
+    try:
+        if not node.has_protected_content:
+            await forward_normal_content(client, node, message)
+            await report_bot_status(client, node, immediate_reply=True)
+        else:
+            await _bot.add_download_task(message, node)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.exception(f"listen_forward 事件处理失败: {e}")
+
+
+def _tg_notify_callback(event: str, message: str):
+    """Forward throttle/limit notifications to Telegram admin."""
+    if _bot.bot is None or _bot.bot_info is None or _bot.app is None:
+        return
+    try:
+        _bot.app.loop.create_task(
+            _bot.bot.send_message(_bot.bot_info.id, f"[{event}] {message}")
+        )
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug(f"发送通知失败: {e}")
 
 
 async def set_listen_forward_msg(
@@ -1469,6 +1521,14 @@ async def set_listen_forward_msg(
         _bot.remove_task_node(_bot.listen_forward_chat[node.chat_id].task_id)
 
     node.is_running = True
+    try:
+        async for latest in get_chat_history_v2(  # type: ignore
+            _bot.client, node.chat_id, limit=1
+        ):
+            node.last_forward_message_id = latest.id
+            break
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug(f"初始化 listen_forward 游标失败: {e}")
     _bot.listen_forward_chat[node.chat_id] = node
 
     if not hasattr(_bot, "monitor_task") or _bot.monitor_task is None:
