@@ -756,6 +756,13 @@ def _check_config() -> bool:
             retention="10 days",
             level=app.log_level,
         )
+        logger.add(
+            os.path.join(app.log_file_path, "download.log"),
+            rotation="10 MB",
+            retention="10 days",
+            level=app.log_level,
+            filter=lambda record: "download" in record["message"].lower(),
+        )
     except Exception as e:
         logger.exception(f"load config error: {e}")
         return False

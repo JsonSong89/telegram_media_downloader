@@ -10,7 +10,17 @@ import time
 from collections import defaultdict
 from urllib.parse import urlparse
 
-from flask import Flask, jsonify, render_template, request
+import json
+
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    render_template,
+    request,
+    send_from_directory,
+    stream_with_context,
+)
 from flask_login import LoginManager, UserMixin, login_required, login_user
 from sqlalchemy import func, select
 
@@ -452,3 +462,33 @@ def api_config():
             "web_port": _app.web_port,
         }
     )
+
+
+@_flask_app.route("/api/events")
+@login_required
+def api_events():
+    """Simple SSE stream for live status (speed/state/throttle)."""
+
+    def _generate():
+        while True:
+            payload = {
+                "download_state": get_download_state().name,
+                "download_speed": get_total_download_speed(),
+                "throttle": throttle.snapshot(),
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+            time.sleep(2)
+
+    return Response(
+        stream_with_context(_generate()), mimetype="text/event-stream"
+    )
+
+
+@_flask_app.route("/app")
+@login_required
+def spa_index():
+    """Serve built React SPA entry."""
+    spa_dir = os.path.join(_flask_app.root_path, "static", "spa")
+    if not os.path.exists(os.path.join(spa_dir, "index.html")):
+        return jsonify({"error": "SPA not built; run cd web && npm run build"}), 404
+    return send_from_directory(spa_dir, "index.html")

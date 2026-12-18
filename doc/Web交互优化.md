@@ -77,15 +77,17 @@
 - `DELETE /api/fingerprints/<file_unique_id>`：移除去重指纹
 - `GET/POST /api/concurrency`：读取/调整并发（1–6，调用 `app.set_concurrency` 动态增删 worker）
 - `GET /api/config`：脱敏配置（语言/路径/媒体类型/并发/去重开关等）
+- `GET /api/events`：SSE 实时状态流（速度/状态/冷却限速，2s 推送）
+- `GET /app`：托管构建后的 React SPA（`web/` 源码骨架已建，构建产物输出到 `module/static/spa`）
 - 现有 `/login`、`/`、`/get_download_status`、`/set_download_state`、`/get_app_version`、
-  `/get_download_list` 保留兼容旧模板；React + Vite SPA 尚未搭建
+  `/get_download_list` 保留兼容旧模板；SPA 需 `cd web && npm install && npm run build` 后访问 `/app`（前端依赖安装/构建尚未验证）
 
 ## 6. 待定
 
 - [x] 前端形态 → **React + Vite SPA**（见 §4）
 - [ ] 登录/会话安全方案（见 §5）
-- [ ] 是否加 SSE 实时日志（以及断线重连/多客户端开销）
-- [ ] 动态并发（核心 2.13）由 Web 还是配置/命令控制
+- [x] 加 SSE 实时状态流 `/api/events`（前端消费与断线重连待完善）
+- [x] 动态并发由 Web API `/api/concurrency` 控制（1–6）
 - [ ] 资源包页面在 P1 是否一起上（依赖核心 §3）
 
 ## 7. 依赖与实施顺序
