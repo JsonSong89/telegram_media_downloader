@@ -20,7 +20,7 @@
     + tangyoha 的 2 个补丁（`5adb993 fix: get session`、`51a100c fix: can not use proxy`）
   - 上游原版 `pyrogram/pyrogram` 已归档（最后代码提交 2023-04-30，v2.0.106）
   - Pyrofork 现名 **Kurigram**（`KurimuzonAkuma/pyrogram`），活跃，当前 v2.2.28 / Layer 237 /
-    `requires-python >= 3.10`；tangyoha fork 的两个补丁上游均已覆盖（详见 `doc/功能优化.md` §6）
+    `requires-python >= 3.10`；tangyoha fork 的两个补丁上游均已覆盖（详见 `doc/升级与技术债.md`）
 - 其他运行时依赖偏老：`PyYAML 5.3.1`、`flask 2.2.2`、`Werkzeug 2.2.2`、`loguru 0.6.0`、
   `rich 12.5.1`、`ply 3.11`、`ruamel.yaml 0.17.21`、`PyTgCrypto 1.2.6`、`pycryptodome 3.18.0`
 - 本机：`python3` = 3.15.3（uv 管理，`/root/.local/bin/python3`）；系统 `/usr/bin/python3` 仍为 3.11.2；`uv` 0.14.0 在 `/root/.local/bin/uv`
@@ -49,8 +49,10 @@ config.yaml / data.yaml     配置与下载进度（运行期状态，勿提交�
 ## 文档维护规则
 
 - **方案/需求先行**：非平凡功能先写进 `doc/`，再实现；`doc/README.md` 是索引。
-- 当前优化池与调研结论：`doc/功能优化.md`（Hermes 吸收、SQLite 历史+去重、资源包索引、
-  Web 控制台、Kurigram 升级、Python 3.15、已知 hack 技术债见 §11）。
+- 优化文档：`doc/功能优化.md` 是总览（依赖/冲突/路线图）；
+  子文档 `doc/升级与技术债.md`（Kurigram + Python 3.15 + hack 清理）、
+  `doc/核心功能优化.md`（Hermes 吸收、SQLite 历史+去重、资源包索引）、
+  `doc/Web交互优化.md`（Web 控制台）。索引见 `doc/README.md`。
 - skill 统一放 `.agents/skills/<name>/SKILL.md`（Agent Skills 规范，frontmatter 含 `name`/`description`）；
   不用 `.claude/skills/`。
 - 一次性流水/临时数据放 `memory/`（不要混进 `doc/`）。
@@ -75,4 +77,4 @@ config.yaml / data.yaml     配置与下载进度（运行期状态，勿提交�
 
 - **不主动 push**：改动先本地 commit，等用户明确要求再推。
 - 不提交真实 `api_id/api_hash/bot_token/session` 文件、`config.yaml`/`data.yaml` 中的真实值。
-- 不破坏收藏夹/历史分页/大文件下载/代理这些核心能力；改动前先对照 `doc/功能优化.md` 的兼容性说明。
+- 不破坏收藏夹/历史分页/大文件下载/代理这些核心能力；改动前先对照 `doc/功能优化.md` 与对应子文档的兼容性说明。

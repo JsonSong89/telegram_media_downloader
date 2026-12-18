@@ -1,0 +1,87 @@
+# Web 交互优化
+
+> 归属：[功能优化总览](功能优化.md) 的子文档。范围：Web 控制台信息架构、API 清单、
+> 前端形态、登录与安全、实时状态。依赖 [升级与技术债.md](升级与技术债.md) 的 Flask 3 升级
+> 与 [核心功能优化.md](核心功能优化.md) 的数据层 API。
+> 状态约定：`待评估` → `计划` → `进行中` → `已完成` / `暂缓` / `不做`
+
+## 1. 现状（已核对代码）
+
+- 后端：`module/web.py`，Flask 2.2.2 + flask-login，路由很少：
+  `/login`、`/`、`/get_download_status`、`/set_download_state`、`/get_app_version`、`/get_download_list`
+- 模板：`module/templates/index.html`、`login.html`；静态资源：`module/static/`（layui + crypto-js AES）
+- 状态：`module/download_stat.py` 全局 dict（下载速度/结果/状态），进程内共享
+- 安全现状（待改）：
+  - `_flask_app.secret_key = "tdl"` 硬编码
+  - 登录用户表 `web_login_users` 来自配置 `web_login_secret`，明文比对；前端用 AES-CBC 加密口令
+  - 无 CSRF、无登录限流、未见 `SameSite` 配置
+- 并发与数据：下载状态为内存态，无任务/历史持久化查询接口（依赖核心功能的数据层）
+
+## 2. 可吸收的参考实现
+
+- Hermes：原生 HTML/CSS/JS 新 UI，4 标签页 + 暂停/恢复/删除/重试/搜索/无限滚动，
+  并发数下拉动态调整，失败列表 + 重试，静默限速横幅
+- bohe-bike：React 19 + Vite + TS SPA（NIGHT/LAB 主题），
+  仪表盘/结果归档/整理计划/频道订阅/实时 SSE 日志/在线设置
+- since25：Tasks 页提交资源包/评论链接、Prescan 预扫选择、资源包/频道/关键词监控页面
+- imHansiy：细粒度任务暂停/恢复/取消、WebDAV 状态
+- omwk：移动端响应式
+- hylqs97：登录/onboarding 布局、频道下载目录直达、按 views/reactions 排序
+
+## 3. 信息架构与 API 清单（先设计，后实现）
+
+先出「页面 → 接口 → 数据来源」清单，再决定前端形态。初步页面与接口草案：
+
+| 页面 | 主要接口（草案） | 数据来源 |
+|---|---|---|
+| 仪表盘/概览 | 总速度、队列长度、任务状态计数、限速横幅状态 | `download_stat` + SQLite `tasks` |
+| 下载队列/任务 | 列表/分页/暂停/恢复/取消/重试/删除/动态并发 | SQLite `tasks` |
+| 下载历史/归档 | 按状态/频道/关键词分页查询、单条/批量重试、移除指纹 | SQLite `download_history` / `media_fingerprints` |
+| 频道与配置 | 读/写配置项（脱敏）、启停、语言、过滤规则 | `Application` 配置层（注意与 `data.yaml` 兼容） |
+| 资源包（P1 后） | 包列表/筛选/补扫/提交下载、频道扫描进度、关键词规则 | SQLite 索引表 + 扫描器 |
+| 实时状态/日志 | SSE 或轮询：速度、进度、日志尾部、限速/冷却状态 | `download_stat` + 日志缓冲 |
+| 登录 | 登录/登出、会话保持、可选 2FA/口令哈希 | 配置 `web_login_secret`（改造后） |
+
+设计原则：
+
+- 后端先提供稳定 JSON API（不把业务逻辑塞进模板），前端（无论 A/B）只消费 API
+- 所有写操作要幂等/可重试，状态以 SQLite 为准，内存态只做实时指标缓存
+- 新增接口统一 `@login_required`，写接口加 CSRF 或同源校验
+
+## 4. 前端形态 A/B（待确认）
+
+- 选项 A：保持 Flask + 原生 JS 重写（轻量，无 Node 构建链，参考 Hermes/Dragon-son）
+- 选项 B：React + Vite + TS SPA（体验最好，需要引入 Node 构建，参考 bohe-bike；
+  注意「暂缓 Node 重写」只针对后端，前端构建链需单独确认）
+
+决策时机：Flask 3 升级（1B）完成后再定；选 B 时 `module/web.py` 仅保留 JSON API 与静态托管，
+前端独立构建产物放 `module/static/` 或独立目录。
+
+## 5. 安全加固（与 Flask 3 升级同批，P1）
+
+- [ ] `secret_key` 改为环境变量/随机生成持久化，移除硬编码 `"tdl"`
+- [ ] 登录口令改哈希存储/校验，评估替换前端 AES-CBC 方案（HTTPS 场景下直接 POST 即可）
+- [ ] 会话 Cookie 加 `SameSite`/`Secure`/`HttpOnly`
+- [ ] 登录失败限流/锁定；敏感配置接口脱敏（不返回 api_hash/token/session）
+- [ ] 写接口 CSRF/同源校验
+
+## 6. 待定
+
+- [ ] 前端形态 A/B（见 §4）
+- [ ] 登录/会话安全方案（见 §5）
+- [ ] 是否加 SSE 实时日志（以及断线重连/多客户端开销）
+- [ ] 动态并发（核心 2.13）由 Web 还是配置/命令控制
+- [ ] 资源包页面在 P1 是否一起上（依赖核心 §3）
+
+## 7. 依赖与实施顺序
+
+1. 1B：Flask/Werkzeug/flask-login 升到兼容 Python 3.15 的版本 + 安全项 §5
+2. 2.0：SQLite 数据层（tasks/history/fingerprints）提供查询接口
+3. 3.1：信息架构 + API 清单定稿（本文 §3）
+4. 3.2：前端形态决策（A/B）
+5. 3.3：按页面分批实现（先队列/历史/状态，再配置/资源包/SSE）
+
+## 8. 变更记录
+
+- 2026-12-18：从 `doc/功能优化.md` 拆出（原 §5 Web 控制台强化）；补充现状路由/安全核对、
+  API 清单草案与依赖顺序。
