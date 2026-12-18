@@ -1,0 +1,125 @@
+"""test resource package scanner and package repository/web API"""
+
+import asyncio
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
+
+import module.web as web_module
+from module.database import MysqlConfig, init_database, reset_database
+from module.models import Package, PackageItem, ScanState
+from module.repository import (
+    list_keyword_rules,
+    list_packages,
+    match_keyword_rules,
+    save_keyword_rule,
+)
+from module.scanner import extract_message_media, scan_chat_package
+
+
+async def _fake_history(client, chat_id, **kwargs):
+    yield SimpleNamespace(
+        id=1,
+        video=SimpleNamespace(
+            file_name="a.mp4", file_size=100, file_unique_id="u1"
+        ),
+    )
+    yield SimpleNamespace(id=2, text="no media")
+    yield SimpleNamespace(
+        id=3,
+        photo=SimpleNamespace(
+            file_name=None, file_size=50, file_unique_id="u2"
+        ),
+    )
+
+
+class ScannerTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = TemporaryDirectory()
+        db_path = Path(self._tmpdir.name) / "scan.db"
+        self.database = init_database(
+            MysqlConfig(url=f"sqlite:///{db_path}", auto_migrate=True)
+        )
+
+    def tearDown(self):
+        reset_database()
+        self._tmpdir.cleanup()
+
+    def test_extract_message_media(self):
+        msg = SimpleNamespace(
+            video=SimpleNamespace(file_name="a.mp4", file_size=10, file_unique_id="u")
+        )
+        self.assertEqual(extract_message_media(msg), ("video", "a.mp4", 10, "u"))
+        self.assertIsNone(extract_message_media(SimpleNamespace()))
+
+    def test_scan_chat_package_and_incremental(self):
+        client = SimpleNamespace(get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A")))
+        with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
+            result = asyncio.run(
+                scan_chat_package(client, 123, limit=10, incremental=False)
+            )
+        self.assertEqual(result["scanned"], 3)
+        self.assertEqual(result["indexed"], 2)
+        self.assertEqual(result["last_scanned_message_id"], 3)
+        with self.database.session() as session:
+            packages = list_packages(session, chat_id=123)
+            self.assertEqual(len(packages), 1)
+            self.assertEqual(packages[0].title, "频道A")
+            self.assertEqual(packages[0].total_items, 2)
+            self.assertEqual(packages[0].total_size, 150)
+            self.assertEqual(session.query(PackageItem).count(), 2)
+            state = session.query(ScanState).one()
+            self.assertEqual(state.last_scanned_message_id, 3)
+            self.assertEqual(state.status, "idle")
+
+    def test_keyword_rules(self):
+        with self.database.session() as session:
+            save_keyword_rule(
+                session,
+                group_name="g1",
+                required_keywords=["movie"],
+                exclude_keywords=["bad"],
+            )
+            save_keyword_rule(
+                session,
+                group_name="g2",
+                include_keywords=["anime", "film"],
+                enabled=False,
+            )
+        with self.database.session() as session:
+            rules = list_keyword_rules(session)
+            self.assertEqual(len(rules), 2)
+            self.assertTrue(match_keyword_rules("My Movie 2026", rules))
+            self.assertFalse(match_keyword_rules("bad movie", rules))
+            self.assertFalse(match_keyword_rules("anime film", rules))
+
+    def test_web_packages_endpoint(self):
+        client = SimpleNamespace(get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A")))
+        with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
+            asyncio.run(scan_chat_package(client, 123, incremental=False))
+        app = SimpleNamespace()
+        web_module._app = app  # pylint: disable=protected-access
+        web_module._flask_app.config["LOGIN_DISABLED"] = True  # pylint: disable=protected-access
+        web_module._flask_app.config["TESTING"] = True  # pylint: disable=protected-access
+        try:
+            flask_client = web_module.get_flask_app().test_client()
+            resp = flask_client.get("/api/packages?chat_id=123")
+            self.assertEqual(resp.status_code, 200)
+            items = resp.get_json()["items"]
+            self.assertEqual(len(items), 1)
+            package_id = items[0]["id"]
+            resp = flask_client.get(f"/api/packages/{package_id}/items")
+            self.assertEqual(len(resp.get_json()["items"]), 2)
+            resp = flask_client.get("/api/scan-state?chat_id=123")
+            self.assertEqual(resp.get_json()["state"]["last_scanned_message_id"], 3)
+            resp = flask_client.post(
+                "/api/keyword-rules", json={"group_name": "g", "include_keywords": ["a"]}
+            )
+            self.assertEqual(resp.status_code, 200)
+            rule_id = resp.get_json()["id"]
+            resp = flask_client.delete(f"/api/keyword-rules/{rule_id}")
+            self.assertTrue(resp.get_json()["deleted"])
+        finally:
+            web_module._app = None  # pylint: disable=protected-access

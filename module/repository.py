@@ -158,3 +158,257 @@ def get_download_history(
         stmt = stmt.where(DownloadHistory.status == status)
     stmt = stmt.order_by(DownloadHistory.created_at.desc()).limit(limit)
     return list(session.scalars(stmt).all())
+
+
+def upsert_package(
+    session: Session,
+    *,
+    chat_id: int,
+    anchor_message_id: int = 0,
+    package_type: str = "channel",
+    title: Optional[str] = None,
+    status: Optional[str] = None,
+) -> "Package":
+    """Create or update a resource package."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import Package
+
+    session.flush()
+    row = session.scalars(
+        select(Package).where(
+            Package.chat_id == chat_id,
+            Package.anchor_message_id == anchor_message_id,
+        )
+    ).first()
+    if row is None:
+        row = Package(
+            chat_id=chat_id,
+            anchor_message_id=anchor_message_id,
+            package_type=package_type,
+            title=title,
+            status=status or "indexed",
+        )
+        session.add(row)
+    else:
+        if title:
+            row.title = title
+        if status:
+            row.status = status
+        row.updated_at = _utcnow()
+    return row
+
+
+def upsert_package_item(
+    session: Session,
+    *,
+    package_id: int,
+    chat_id: int,
+    message_id: int,
+    file_unique_id: Optional[str] = None,
+    file_name: Optional[str] = None,
+    media_type: Optional[str] = None,
+    file_size: int = 0,
+) -> "PackageItem":
+    """Insert a package item idempotently."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import PackageItem
+
+    session.flush()
+    row = session.scalars(
+        select(PackageItem).where(
+            PackageItem.package_id == package_id,
+            PackageItem.message_id == message_id,
+        )
+    ).first()
+    if row is None:
+        row = PackageItem(
+            package_id=package_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            file_unique_id=file_unique_id,
+            file_name=file_name,
+            media_type=media_type,
+            file_size=file_size or 0,
+        )
+        session.add(row)
+    else:
+        if file_name:
+            row.file_name = file_name
+        if media_type:
+            row.media_type = media_type
+        if file_size:
+            row.file_size = file_size
+        if file_unique_id:
+            row.file_unique_id = file_unique_id
+    return row
+
+
+def refresh_package_totals(session: Session, package_id: int) -> "Package":
+    """Recalculate package item count/size."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import Package, PackageItem
+
+    session.flush()
+    row = session.get(Package, package_id)
+    if row is None:
+        raise ValueError(f"package {package_id} not found")
+    items = session.scalars(
+        select(PackageItem).where(PackageItem.package_id == package_id)
+    ).all()
+    row.total_items = len(items)
+    row.total_size = sum(item.file_size or 0 for item in items)
+    row.updated_at = _utcnow()
+    return row
+
+
+def list_packages(
+    session: Session,
+    *,
+    chat_id: Optional[int] = None,
+    status: Optional[str] = None,
+    keyword: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    """List resource packages with filters."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import Package
+
+    stmt = select(Package)
+    if chat_id is not None:
+        stmt = stmt.where(Package.chat_id == chat_id)
+    if status:
+        stmt = stmt.where(Package.status == status)
+    if keyword:
+        stmt = stmt.where(Package.title.like(f"%{keyword}%"))
+    stmt = stmt.order_by(Package.updated_at.desc()).limit(limit).offset(offset)
+    return list(session.scalars(stmt).all())
+
+
+def get_package_items(session: Session, package_id: int, limit: int = 500):
+    """List items of a package."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import PackageItem
+
+    stmt = (
+        select(PackageItem)
+        .where(PackageItem.package_id == package_id)
+        .order_by(PackageItem.message_id.asc())
+        .limit(limit)
+    )
+    return list(session.scalars(stmt).all())
+
+
+def update_scan_state(
+    session: Session,
+    chat_id: int,
+    *,
+    last_scanned_message_id: Optional[int] = None,
+    status: Optional[str] = None,
+    error: Optional[str] = None,
+) -> "ScanState":
+    """Upsert per-chat scan cursor/status."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import ScanState
+
+    session.flush()
+    row = session.scalars(
+        select(ScanState).where(ScanState.chat_id == chat_id)
+    ).first()
+    if row is None:
+        row = ScanState(chat_id=chat_id, last_scanned_message_id=0, status="idle")
+        session.add(row)
+    if last_scanned_message_id is not None:
+        row.last_scanned_message_id = max(
+            row.last_scanned_message_id or 0, int(last_scanned_message_id)
+        )
+    if status is not None:
+        row.status = status
+    row.error = error
+    row.updated_at = _utcnow()
+    return row
+
+
+def get_scan_state(session: Session, chat_id: int) -> Optional[dict]:
+    """Return scan state dict for a chat."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import ScanState
+
+    row = session.scalars(
+        select(ScanState).where(ScanState.chat_id == chat_id)
+    ).first()
+    if row is None:
+        return None
+    return {
+        "chat_id": row.chat_id,
+        "last_scanned_message_id": row.last_scanned_message_id,
+        "status": row.status,
+        "error": row.error,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def save_keyword_rule(
+    session: Session,
+    *,
+    group_name: str,
+    required_keywords: Optional[Iterable[str]] = None,
+    include_keywords: Optional[Iterable[str]] = None,
+    exclude_keywords: Optional[Iterable[str]] = None,
+    enabled: bool = True,
+    rule_id: Optional[int] = None,
+) -> "KeywordRule":
+    """Create or update a keyword monitoring rule."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import KeywordRule
+
+    row = session.get(KeywordRule, rule_id) if rule_id else None
+    if row is None:
+        row = KeywordRule(group_name=group_name)
+        session.add(row)
+    row.group_name = group_name
+    row.required_keywords = list(required_keywords or [])
+    row.include_keywords = list(include_keywords or [])
+    row.exclude_keywords = list(exclude_keywords or [])
+    row.enabled = 1 if enabled else 0
+    row.updated_at = _utcnow()
+    return row
+
+
+def list_keyword_rules(session: Session):
+    """List keyword rules."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import KeywordRule
+
+    return list(session.scalars(select(KeywordRule).order_by(KeywordRule.id)).all())
+
+
+def delete_keyword_rule(session: Session, rule_id: int) -> bool:
+    """Delete a keyword rule by id."""
+    # pylint: disable=import-outside-toplevel
+    from module.models import KeywordRule
+
+    row = session.get(KeywordRule, rule_id)
+    if row is None:
+        return False
+    session.delete(row)
+    return True
+
+
+def match_keyword_rules(title: str, rules) -> bool:
+    """Pure helper: whether title matches any enabled keyword rule."""
+    text = (title or "").lower()
+    for rule in rules:
+        if not rule.enabled:
+            continue
+        required = [str(k).lower() for k in (rule.required_keywords or [])]
+        include = [str(k).lower() for k in (rule.include_keywords or [])]
+        exclude = [str(k).lower() for k in (rule.exclude_keywords or [])]
+        if exclude and any(k in text for k in exclude):
+            continue
+        if required and not all(k in text for k in required):
+            continue
+        if include and not any(k in text for k in include):
+            continue
+        return True
+    return False

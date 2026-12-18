@@ -134,3 +134,103 @@ class ChatProgress(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow, onupdate=utcnow
     )
+
+
+class Package(Base):
+    """Resource package aggregated from a channel/comment scan."""
+
+    __tablename__ = "packages"
+
+    id: Mapped[int] = mapped_column(_PK_TYPE, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    anchor_message_id: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0
+    )
+    package_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="channel"
+    )
+    title: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    total_items: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_size: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="indexed", index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "chat_id", "anchor_message_id", name="uq_packages_chat_anchor"
+        ),
+        Index("ix_packages_chat_status", "chat_id", "status"),
+    )
+
+
+class PackageItem(Base):
+    """One media message belonging to a resource package."""
+
+    __tablename__ = "package_items"
+
+    id: Mapped[int] = mapped_column(_PK_TYPE, primary_key=True, autoincrement=True)
+    package_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    file_unique_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    file_name: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    media_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    file_size: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    downloaded: Mapped[bool] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "package_id", "message_id", name="uq_package_items_package_msg"
+        ),
+        Index("ix_package_items_unique_id", "file_unique_id"),
+    )
+
+
+class ScanState(Base):
+    """Per-chat scan cursor/status."""
+
+    __tablename__ = "scan_state"
+
+    id: Mapped[int] = mapped_column(_PK_TYPE, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    last_scanned_message_id: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="idle", index=True
+    )
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class KeywordRule(Base):
+    """Keyword monitoring rule group."""
+
+    __tablename__ = "keyword_rules"
+
+    id: Mapped[int] = mapped_column(_PK_TYPE, primary_key=True, autoincrement=True)
+    group_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    required_keywords: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    include_keywords: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    exclude_keywords: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )

@@ -28,7 +28,15 @@ import utils
 from module.app import Application
 from module.database import DatabaseError, get_database
 from module.models import DownloadHistory, MediaFingerprint, Task
-from module.repository import get_download_history
+from module.repository import (
+    delete_keyword_rule,
+    get_download_history,
+    get_package_items,
+    get_scan_state,
+    list_keyword_rules,
+    list_packages,
+    save_keyword_rule,
+)
 from module.throttle import throttle
 from module.download_stat import (
     DownloadState,
@@ -492,3 +500,141 @@ def spa_index():
     if not os.path.exists(os.path.join(spa_dir, "index.html")):
         return jsonify({"error": "SPA not built; run cd web && npm run build"}), 404
     return send_from_directory(spa_dir, "index.html")
+
+
+@_flask_app.route("/api/packages")
+@login_required
+def api_packages():
+    """List resource packages."""
+    chat_id = request.args.get("chat_id", type=int)
+    status = request.args.get("status")
+    keyword = request.args.get("keyword")
+    limit = min(request.args.get("limit", default=50, type=int), 500)
+    offset = request.args.get("offset", default=0, type=int)
+    try:
+        database = get_database()
+        with database.session() as session:
+            rows = list_packages(
+                session,
+                chat_id=chat_id,
+                status=status,
+                keyword=keyword,
+                limit=limit,
+                offset=offset,
+            )
+            items = [
+                {
+                    "id": row.id,
+                    "chat_id": row.chat_id,
+                    "anchor_message_id": row.anchor_message_id,
+                    "package_type": row.package_type,
+                    "title": row.title,
+                    "total_items": row.total_items,
+                    "total_size": row.total_size,
+                    "status": row.status,
+                    "updated_at": row.updated_at.isoformat()
+                    if row.updated_at
+                    else None,
+                }
+                for row in rows
+            ]
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"items": [], "error": str(exc)}), 503
+    return jsonify({"items": items})
+
+
+@_flask_app.route("/api/packages/<int:package_id>/items")
+@login_required
+def api_package_items(package_id):
+    """List items of a package."""
+    try:
+        database = get_database()
+        with database.session() as session:
+            rows = get_package_items(session, package_id)
+            items = [
+                {
+                    "id": row.id,
+                    "message_id": row.message_id,
+                    "file_unique_id": row.file_unique_id,
+                    "file_name": row.file_name,
+                    "media_type": row.media_type,
+                    "file_size": row.file_size,
+                    "downloaded": bool(row.downloaded),
+                }
+                for row in rows
+            ]
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"items": [], "error": str(exc)}), 503
+    return jsonify({"items": items})
+
+
+@_flask_app.route("/api/scan-state")
+@login_required
+def api_scan_state():
+    """Get scan state for a chat."""
+    chat_id = request.args.get("chat_id", type=int)
+    if chat_id is None:
+        return jsonify({"error": "chat_id required"}), 400
+    try:
+        database = get_database()
+        with database.session() as session:
+            state = get_scan_state(session, chat_id)
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"error": str(exc)}), 503
+    return jsonify({"state": state})
+
+
+@_flask_app.route("/api/keyword-rules", methods=["GET", "POST"])
+@login_required
+def api_keyword_rules():
+    """List or create/update keyword rules."""
+    try:
+        database = get_database()
+        if request.method == "GET":
+            with database.session() as session:
+                rules = [
+                    {
+                        "id": row.id,
+                        "group_name": row.group_name,
+                        "required_keywords": row.required_keywords or [],
+                        "include_keywords": row.include_keywords or [],
+                        "exclude_keywords": row.exclude_keywords or [],
+                        "enabled": bool(row.enabled),
+                    }
+                    for row in list_keyword_rules(session)
+                ]
+            return jsonify({"items": rules})
+        data = request.get_json(silent=True) or {}
+        group_name = data.get("group_name")
+        if not group_name:
+            return jsonify({"error": "group_name required"}), 400
+        with database.session() as session:
+            row = save_keyword_rule(
+                session,
+                group_name=group_name,
+                required_keywords=data.get("required_keywords"),
+                include_keywords=data.get("include_keywords"),
+                exclude_keywords=data.get("exclude_keywords"),
+                enabled=bool(data.get("enabled", True)),
+                rule_id=data.get("id"),
+            )
+            session.flush()
+            rule_id = row.id
+        return jsonify({"id": rule_id})
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"error": str(exc)}), 503
+
+
+@_flask_app.route("/api/keyword-rules/<int:rule_id>", methods=["DELETE"])
+@login_required
+def api_delete_keyword_rule(rule_id):
+    """Delete a keyword rule."""
+    try:
+        database = get_database()
+        with database.session() as session:
+            deleted = delete_keyword_rule(session, rule_id)
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"deleted": False, "error": str(exc)}), 503
+    if not deleted:
+        return jsonify({"deleted": False}), 404
+    return jsonify({"deleted": True})
