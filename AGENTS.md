@@ -66,7 +66,9 @@ config.yaml / data.yaml     配置与下载进度（运行期状态，勿提交�
 1. 先把 `doc/` 维护好，不急着动代码。
 2. **暂缓 Node.js 重写**；继续 Python 路线（Web 前端例外：已定 React + Vite SPA）。
 3. 优化吸收方向：Hermes（任务持久化/崩溃恢复/FLOOD_WAIT/事件驱动监听等）、
-   **MySQL 单库**下载历史 + 跨频道去重、资源包索引、Web 控制台强化。
+   **MySQL 单库**（外部服务，SQLAlchemy 2.x + Alembic + PyMySQL；不可用 fail-fast；
+   旧 `data.yaml` 一次性迁移后 **yaml 只放配置**）下载历史 + 跨频道去重、资源包索引、Web 控制台强化。
+   整理器与 SHA-256 内容去重放 P2。
 4. 依赖升级方向：**Python 直接 3.15**（`.venv` 已建）；**Kurigram 2.2.28 已锁版本**，
    先做代码适配（HookClient），再升级其余依赖；**移除 aligo**。
 
