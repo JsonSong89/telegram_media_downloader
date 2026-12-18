@@ -42,6 +42,7 @@ module/
 utils/                      format / crypto / meta_data / file_management / updates 等
 tests/                      pytest（约 2.6k 行）
 doc/                        场景文档（索引见 doc/README.md）
+.agents/skills/             pi / Agent Skills 规范的项目内 skill（SKILL.md）
 config.yaml / data.yaml     配置与下载进度（运行期状态，勿提交真实凭据）
 ```
 
@@ -49,7 +50,9 @@ config.yaml / data.yaml     配置与下载进度（运行期状态，勿提交�
 
 - **方案/需求先行**：非平凡功能先写进 `doc/`，再实现；`doc/README.md` 是索引。
 - 当前优化池与调研结论：`doc/功能优化.md`（Hermes 吸收、SQLite 历史+去重、资源包索引、
-  Web 控制台、Kurigram 升级、Python 3.15）。
+  Web 控制台、Kurigram 升级、Python 3.15、已知 hack 技术债见 §11）。
+- skill 统一放 `.agents/skills/<name>/SKILL.md`（Agent Skills 规范，frontmatter 含 `name`/`description`）；
+  不用 `.claude/skills/`。
 - 一次性流水/临时数据放 `memory/`（不要混进 `doc/`）。
 - 用户明确要求「先文档、不动手」时，只维护文档，不改代码。
 
