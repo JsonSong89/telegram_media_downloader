@@ -3,6 +3,7 @@ api_id: your_api_id
 chat:
 - chat_id: telegram_chat_id
   last_read_message_id: 0
+enable_global_dedup: false
 file_formats:
   audio:
   - all

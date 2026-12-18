@@ -42,6 +42,10 @@ module/
   database.py               MySQL/SQLAlchemy 引擎、配置（config.yaml mysql 段 + TDL_MYSQL_* 环境变量）、启动 fail-fast
   models.py                 ORM 模型（tasks/download_history/media_fingerprints/chat_progress）
   migrate_data.py           旧 data.yaml/config.yaml 动态状态一次性迁移到 MySQL
+  repository.py             运行期数据访问（chat_progress/download_history/media_fingerprints）
+  task_store.py             任务 ID(MMDD-N)/pending message 队列/崩溃恢复
+  throttle.py               全局冷却（FLOOD_WAIT）与低速限速检测状态
+  notify.py                 通知回调枢纽
   filter.py                 ply 实现的 download_filter 表达式 DSL
   cloud_drive.py            rclone 上传（aligo 已定移除，待清理）
   language.py               多语言(EN/ZH/RU/UA)

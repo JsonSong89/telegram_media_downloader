@@ -59,13 +59,26 @@
 - 实施时机：Flask 3 升级（1B）完成、MySQL 数据层 API 就绪后开始
 - 可复用参考：bohe-bike 的主题/页面结构、Hermes 的交互细节（暂停/恢复/重试/搜索/无限滚动）
 
-## 5. 安全加固（与 Flask 3 升级同批，P1）
+## 5. 安全加固（与 Flask 3 升级同批，P1，已落地后端部分）
 
-- [ ] `secret_key` 改为环境变量/随机生成持久化，移除硬编码 `"tdl"`
-- [ ] 登录口令改哈希存储/校验，评估替换前端 AES-CBC 方案（HTTPS 场景下直接 POST 即可）
-- [ ] 会话 Cookie 加 `SameSite`/`Secure`/`HttpOnly`
-- [ ] 登录失败限流/锁定；敏感配置接口脱敏（不返回 api_hash/token/session）
-- [ ] 写接口 CSRF/同源校验
+- [x] `secret_key` 改为环境变量 `TDL_WEB_SECRET_KEY` / 启动随机生成，移除硬编码 `"tdl"`
+- [x] 登录口令支持 `sha256:<hex>` 哈希存储（兼容明文配置），比较改 `hmac.compare_digest`；
+      前端 AES-CBC 传输暂保留兼容，后续随 SPA 切 HTTPS 直传
+- [x] 会话 Cookie 加 `SameSite=Lax`/`HttpOnly`/`Secure`（`TDL_WEB_COOKIE_SECURE` 控制）
+- [x] 登录失败限流（同 IP 5 次/5 分钟返回 429）；`/api/config` 脱敏不返回 api_id/api_hash/token
+- [x] `/api/*` 写接口同源校验（Origin/Referer 与 Host 比对，跨源 403）
+- [ ] 完整 CSRF token（SPA 上线后加）
+
+## 5.1 已落地 JSON API（后端）
+
+- `GET /api/status`：下载状态/速度、throttle 冷却与限速状态、`tasks` 状态计数、当前并发
+- `GET /api/tasks`：`tasks` 分页查询（status/chat_id/limit/offset）
+- `GET /api/history`：`download_history` 查询（status/chat_id/limit）
+- `DELETE /api/fingerprints/<file_unique_id>`：移除去重指纹
+- `GET/POST /api/concurrency`：读取/调整并发（1–6，调用 `app.set_concurrency` 动态增删 worker）
+- `GET /api/config`：脱敏配置（语言/路径/媒体类型/并发/去重开关等）
+- 现有 `/login`、`/`、`/get_download_status`、`/set_download_state`、`/get_app_version`、
+  `/get_download_list` 保留兼容旧模板；React + Vite SPA 尚未搭建
 
 ## 6. 待定
 
@@ -89,3 +102,5 @@
   API 清单草案与依赖顺序。
 - 2026-12-18：按决策更新——前端定为 **React + Vite SPA**；数据源由 SQLite 改为 MySQL。
 - 2026-12-18：配置页数据源明确为 `config.yaml`（yaml 只放配置，动态状态在 MySQL）。
+- 2026-12-18：落地 Web 后端 JSON API（status/tasks/history/fingerprints/concurrency/config）
+  与安全加固（secret_key/哈希口令/限流/SameSite/同源/脱敏）；React SPA 前端待搭建。
