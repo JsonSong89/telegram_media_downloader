@@ -13,6 +13,7 @@ from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
+from module.database import DatabaseError, init_database
 from module.download_stat import update_download_status
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
@@ -649,6 +650,12 @@ async def stop_server(client: pyrogram.Client):
 def main():
     """Main function of the downloader."""
     tasks = []
+    try:
+        init_database(app.mysql_config)
+    except DatabaseError as exc:
+        logger.error(f"数据库不可用，启动中止：{exc}")
+        raise SystemExit(1) from exc
+
     client = HookClient(
         "media_downloader",
         api_id=app.api_id,

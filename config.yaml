@@ -22,3 +22,11 @@ media_types:
 - video_note
 # in linux please use /
 # save_path: E:\github\telegram_media_downloader
+# 统一数据层（外部 MySQL 服务；不可用则启动报错退出）
+mysql:
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: ""
+  database: telegram_media_downloader
+  auto_migrate: true

@@ -39,11 +39,15 @@ module/
   get_chat_history_v2.py    raw messages.GetHistory 分页（含收藏夹 me）
   send_media_group_v2.py    raw API 发媒体组
   web.py                    Flask Web UI（layui 静态资源）
+  database.py               MySQL/SQLAlchemy 引擎、配置（config.yaml mysql 段 + TDL_MYSQL_* 环境变量）、启动 fail-fast
+  models.py                 ORM 模型（tasks/download_history/media_fingerprints/chat_progress）
+  migrate_data.py           旧 data.yaml/config.yaml 动态状态一次性迁移到 MySQL
   filter.py                 ply 实现的 download_filter 表达式 DSL
   cloud_drive.py            rclone 上传（aligo 已定移除，待清理）
   language.py               多语言(EN/ZH/RU/UA)
 utils/                      format / crypto / meta_data / file_management / updates 等
 tests/                      pytest（约 2.6k 行）
+migrations/                 Alembic 迁移脚本（初始 0001_initial）
 doc/                        场景文档（索引见 doc/README.md）
 .agents/skills/             pi / Agent Skills 规范的项目内 skill（SKILL.md）
 config.yaml / data.yaml     配置与下载进度（运行期状态，勿提交真实凭据）

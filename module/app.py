@@ -14,6 +14,7 @@ from loguru import logger
 from ruamel import yaml
 
 from module.cloud_drive import CloudDrive, CloudDriveConfig
+from module.database import MysqlConfig
 from module.filter import Filter
 from module.language import Language, set_language
 from utils.format import replace_date_time, validate_title
@@ -417,6 +418,7 @@ class Application:
             yaml.comments.CommentedSeq([])
         )
         self.group_add_advertisement: dict = {}
+        self.mysql_config: Optional[MysqlConfig] = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
         self.loop = asyncio.new_event_loop()
@@ -529,6 +531,8 @@ class Application:
         self.start_timeout = get_config(
             _config, "start_timeout", self.start_timeout, int
         )
+
+        self.mysql_config = MysqlConfig.from_config(_config)
 
         self.allowed_user_ids = get_config(
             _config,

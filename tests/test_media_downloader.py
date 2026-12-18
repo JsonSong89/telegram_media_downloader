@@ -57,6 +57,7 @@ MOCK_CONF = {
     "file_formats": {"audio": ["all"], "voice": ["all"], "video": ["all"]},
     "save_path": MOCK_DIR,
     "file_name_prefix": ["message_id", "caption", "file_name"],
+    "mysql": {"url": "sqlite:////tmp/tdl_test.db", "auto_migrate": False},
 }
 
 event_str = "asyncio.AbstractEventLoop.run_forever"
