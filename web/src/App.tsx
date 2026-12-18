@@ -1,12 +1,40 @@
-import { useEffect, useState } from "react";
-import { apiGet, apiPost } from "./api";
+import { useCallback, useEffect, useState } from "react";
+import { apiDelete, apiGet, apiPost } from "./api";
+
+type TabKey =
+  | "overview"
+  | "downloads"
+  | "tasks"
+  | "history"
+  | "packages"
+  | "config";
+
+type Throttle = {
+  cooling_down: boolean;
+  cooldown_remaining: number;
+  speed_limited: boolean;
+};
 
 type Status = {
   download_state: string;
+  download_speed: number;
   download_speed_text: string;
-  throttle: { cooling_down: boolean; cooldown_remaining: number; speed_limited: boolean };
+  throttle: Throttle;
   task_counts: Record<string, number>;
   max_download_task: number | null;
+};
+
+type DownloadItem = {
+  chat_id: number;
+  message_id: number;
+  file_name: string | null;
+  total_size: number;
+  down_byte: number;
+  progress: number;
+  download_speed: number;
+  status: string;
+  task_id: string | null;
+  start_time: number | null;
 };
 
 type TaskItem = {
@@ -15,119 +43,927 @@ type TaskItem = {
   task_type: string;
   chat_id: number;
   status: string;
+  total_count: number | null;
+  success_count: number | null;
+  failed_count: number | null;
+  skipped_count: number | null;
+  error: string | null;
   created_at: string | null;
+  updated_at: string | null;
 };
 
 type HistoryItem = {
   id: number;
   chat_id: number;
   message_id: number;
+  file_unique_id: string | null;
   file_name: string | null;
+  media_type: string | null;
+  file_size: number | null;
   status: string;
+  error: string | null;
+  task_id: string | null;
   created_at: string | null;
 };
 
+type PackageItem = {
+  id: number;
+  chat_id: number;
+  anchor_message_id: number | null;
+  package_type: string;
+  title: string | null;
+  total_items: number | null;
+  total_size: number | null;
+  status: string;
+  updated_at: string | null;
+};
+
+type PackageRow = {
+  id: number;
+  message_id: number;
+  file_unique_id: string | null;
+  file_name: string | null;
+  media_type: string | null;
+  file_size: number | null;
+  downloaded: boolean;
+};
+
+type KeywordRule = {
+  id: number;
+  group_name: string;
+  required_keywords: string[];
+  include_keywords: string[];
+  exclude_keywords: string[];
+  enabled: boolean;
+};
+
+const TABS: { key: TabKey; label: string }[] = [
+  { key: "overview", label: "概览" },
+  { key: "downloads", label: "下载" },
+  { key: "tasks", label: "任务" },
+  { key: "history", label: "历史" },
+  { key: "packages", label: "资源包" },
+  { key: "config", label: "配置" },
+];
+
+const STATUS_LABELS: Record<string, string> = {
+  downloading: "下载中",
+  success: "成功",
+  failed: "失败",
+  skipped: "已跳过",
+  running: "进行中",
+  pending: "等待中",
+  interrupted: "已中断",
+  completed: "已完成",
+  error: "错误",
+  paused: "已暂停",
+};
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+}
+
+function formatSpeed(bytes: number | null | undefined): string {
+  return `${formatBytes(bytes)}/s`;
+}
+
+function statusLabel(status: string): string {
+  return STATUS_LABELS[status] ?? status;
+}
+
+function formatTime(value: string | null | undefined): string {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString();
+}
+
+function StatusBadge({ status }: { status: string }) {
+  return <span className={`badge ${status}`}>{statusLabel(status)}</span>;
+}
+
+function ProgressBar({ value }: { value: number }) {
+  const clamped = Math.max(0, Math.min(100, value));
+  return (
+    <div className="progress" title={`${clamped}%`}>
+      <div className="progress-bar" style={{ width: `${clamped}%` }} />
+    </div>
+  );
+}
+
 export default function App() {
+  const [tab, setTab] = useState<TabKey>("overview");
   const [status, setStatus] = useState<Status | null>(null);
+  const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  const [concurrency, setConcurrency] = useState(5);
+  const [packages, setPackages] = useState<PackageItem[]>([]);
+  const [packageItems, setPackageItems] = useState<PackageRow[]>([]);
+  const [selectedPackage, setSelectedPackage] = useState<PackageItem | null>(null);
+  const [rules, setRules] = useState<KeywordRule[]>([]);
+  const [config, setConfig] = useState<Record<string, unknown> | null>(null);
+  const [concurrency, setConcurrency] = useState<number>(3);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
 
-  const refresh = async () => {
+  const [downloadFilter, setDownloadFilter] = useState<string>("all");
+  const [taskStatusFilter, setTaskStatusFilter] = useState<string>("");
+  const [taskChatFilter, setTaskChatFilter] = useState<string>("");
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<string>("");
+  const [historyChatFilter, setHistoryChatFilter] = useState<string>("");
+
+  const [scanChatId, setScanChatId] = useState("");
+  const [scanLimit, setScanLimit] = useState("0");
+  const [scanTitle, setScanTitle] = useState("");
+  const [scanType, setScanType] = useState("channel");
+  const [scanIncremental, setScanIncremental] = useState(true);
+  const [scanning, setScanning] = useState(false);
+
+  const [ruleGroup, setRuleGroup] = useState("");
+  const [ruleRequired, setRuleRequired] = useState("");
+  const [ruleInclude, setRuleInclude] = useState("");
+  const [ruleExclude, setRuleExclude] = useState("");
+
+  const refreshLive = useCallback(async () => {
     try {
-      const [s, t, h] = await Promise.all([
+      const [s, d] = await Promise.all([
         apiGet<Status>("/api/status"),
-        apiGet<{ items: TaskItem[] }>("/api/tasks?limit=50"),
-        apiGet<{ items: HistoryItem[] }>("/api/history?limit=50"),
+        apiGet<{ items: DownloadItem[] }>("/api/downloads"),
       ]);
       setStatus(s);
-      setTasks(t.items);
-      setHistory(h.items);
+      setDownloads(d.items);
       if (s.max_download_task) setConcurrency(s.max_download_task);
       setError("");
     } catch (e) {
       setError(String(e));
     }
-  };
+  }, []);
+
+  const refreshTasks = useCallback(async () => {
+    const params = new URLSearchParams({ limit: "100" });
+    if (taskStatusFilter) params.set("status", taskStatusFilter);
+    if (taskChatFilter.trim()) params.set("chat_id", taskChatFilter.trim());
+    try {
+      const res = await apiGet<{ items: TaskItem[] }>(`/api/tasks?${params}`);
+      setTasks(res.items);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [taskStatusFilter, taskChatFilter]);
+
+  const refreshHistory = useCallback(async () => {
+    const params = new URLSearchParams({ limit: "100" });
+    if (historyStatusFilter) params.set("status", historyStatusFilter);
+    if (historyChatFilter.trim()) params.set("chat_id", historyChatFilter.trim());
+    try {
+      const res = await apiGet<{ items: HistoryItem[] }>(`/api/history?${params}`);
+      setHistory(res.items);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [historyStatusFilter, historyChatFilter]);
+
+  const refreshPackages = useCallback(async () => {
+    try {
+      const res = await apiGet<{ items: PackageItem[] }>("/api/packages?limit=200");
+      setPackages(res.items);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  const refreshRules = useCallback(async () => {
+    try {
+      const res = await apiGet<{ items: KeywordRule[] }>("/api/keyword-rules");
+      setRules(res.items);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  const refreshConfig = useCallback(async () => {
+    try {
+      const res = await apiGet<Record<string, unknown>>("/api/config");
+      setConfig(res);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
 
   useEffect(() => {
-    refresh();
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, []);
+    refreshLive();
+    const timer = window.setInterval(refreshLive, 1500);
+    return () => window.clearInterval(timer);
+  }, [refreshLive]);
+
+  useEffect(() => {
+    if (tab === "tasks") refreshTasks();
+    if (tab === "history") refreshHistory();
+    if (tab === "packages") {
+      refreshPackages();
+      refreshRules();
+    }
+    if (tab === "config") refreshConfig();
+  }, [tab, refreshTasks, refreshHistory, refreshPackages, refreshRules, refreshConfig]);
 
   const updateConcurrency = async (value: number) => {
     setConcurrency(value);
-    await apiPost("/api/concurrency", { value });
-    await refresh();
+    try {
+      await apiPost("/api/concurrency", { value });
+      await refreshLive();
+    } catch (e) {
+      setError(String(e));
+    }
   };
 
+  const toggleDownloadState = async () => {
+    if (!status) return;
+    const next =
+      status.download_state === "Downloading" ? "pause" : "continue";
+    try {
+      await apiPost("/api/download-state", { state: next });
+      await refreshLive();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const loadPackageItems = async (pkg: PackageItem) => {
+    setSelectedPackage(pkg);
+    try {
+      const res = await apiGet<{ items: PackageRow[] }>(
+        `/api/packages/${pkg.id}/items`,
+      );
+      setPackageItems(res.items);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const submitScan = async () => {
+    setNotice("");
+    setError("");
+    if (!scanChatId.trim()) {
+      setError("请填写频道 chat_id");
+      return;
+    }
+    setScanning(true);
+    try {
+      const res = await apiPost<{ started: boolean; chat_id?: number; error?: string }>(
+        "/api/packages/scan",
+        {
+          chat_id: Number(scanChatId),
+          limit: Number(scanLimit) || 0,
+          title: scanTitle || undefined,
+          package_type: scanType,
+          incremental: scanIncremental,
+        },
+      );
+      if (res.started) {
+        setNotice(`已开始扫描频道 ${res.chat_id}`);
+        await refreshPackages();
+      } else {
+        setError(res.error || "扫描未启动");
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const addRule = async () => {
+    if (!ruleGroup.trim()) {
+      setError("请填写分组名");
+      return;
+    }
+    const split = (text: string) =>
+      text
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    try {
+      await apiPost("/api/keyword-rules", {
+        group_name: ruleGroup.trim(),
+        required_keywords: split(ruleRequired),
+        include_keywords: split(ruleInclude),
+        exclude_keywords: split(ruleExclude),
+        enabled: true,
+      });
+      setRuleGroup("");
+      setRuleRequired("");
+      setRuleInclude("");
+      setRuleExclude("");
+      await refreshRules();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const removeRule = async (id: number) => {
+    try {
+      await apiDelete(`/api/keyword-rules/${id}`);
+      await refreshRules();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const removeFingerprint = async (item: HistoryItem) => {
+    if (!item.file_unique_id) return;
+    if (!window.confirm(`移除指纹 ${item.file_unique_id}？移除后可重新下载该文件。`)) {
+      return;
+    }
+    try {
+      await apiDelete(`/api/fingerprints/${encodeURIComponent(item.file_unique_id)}`);
+      await refreshHistory();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const filteredDownloads = downloads.filter((item) => {
+    if (downloadFilter === "all") return true;
+    return item.status === downloadFilter;
+  });
+
+  const activeCount = downloads.filter((d) => d.status === "downloading").length;
+  const isRunning = status?.download_state === "Downloading";
+
   return (
-    <main style={{ fontFamily: "system-ui", padding: 24, maxWidth: 1100, margin: "0 auto" }}>
-      <h1>Telegram Media Downloader</h1>
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
-      {status && (
-        <section>
-          <p>状态：{status.download_state} ｜ 速度：{status.download_speed_text}</p>
-          {status.throttle.cooling_down && (
-            <p style={{ color: "orange" }}>
-              冷却中：剩余 {status.throttle.cooldown_remaining}s
-            </p>
-          )}
-          {status.throttle.speed_limited && (
-            <p style={{ color: "orange" }}>检测到静默限速</p>
-          )}
-          <p>任务计数：{JSON.stringify(status.task_counts)}</p>
-          <label>
-            并发数：
-            <select
-              value={concurrency}
-              onChange={(e) => updateConcurrency(Number(e.target.value))}
-            >
-              {[1, 2, 3, 4, 5, 6].map((n) => (
-                <option key={n} value={n}>{n}</option>
+    <div className="app-shell">
+      <header className="topbar">
+        <span className="brand">Telegram Media Downloader</span>
+        {status && (
+          <span className={`pill ${isRunning ? "running" : "paused"}`}>
+            {isRunning ? "运行中" : "已暂停"}
+          </span>
+        )}
+        {status && (
+          <span className="pill">速度 {formatSpeed(status.download_speed)}</span>
+        )}
+        {status && <span className="pill">活跃下载 {activeCount}</span>}
+        <span className="topbar-spacer" />
+        {status && (
+          <>
+            <label className="checkbox-row">
+              并发
+              <select
+                className="select"
+                value={concurrency}
+                onChange={(e) => updateConcurrency(Number(e.target.value))}
+              >
+                {[1, 2, 3, 4, 5, 6].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button className="btn" onClick={toggleDownloadState}>
+              {isRunning ? "暂停" : "继续"}
+            </button>
+          </>
+        )}
+      </header>
+
+      <nav className="tabs">
+        {TABS.map((t) => (
+          <button
+            key={t.key}
+            className={`tab-btn ${tab === t.key ? "active" : ""}`}
+            onClick={() => setTab(t.key)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </nav>
+
+      <main className="content">
+        {error && <div className="error-banner">{error}</div>}
+        {notice && <div className="banner">{notice}</div>}
+
+        {tab === "overview" && (
+          <>
+            {status?.throttle.cooling_down && (
+              <div className="banner">
+                冷却中：剩余 {status.throttle.cooldown_remaining}s
+              </div>
+            )}
+            {status?.throttle.speed_limited && (
+              <div className="banner">检测到静默限速，下载速度持续低于阈值</div>
+            )}
+            <section className="cards">
+              <div className="card">
+                <div className="card-label">下载状态</div>
+                <div className="card-value">
+                  {status ? (isRunning ? "运行中" : "已暂停") : "-"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="card-label">总速度</div>
+                <div className="card-value">
+                  {status ? formatSpeed(status.download_speed) : "-"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="card-label">活跃下载</div>
+                <div className="card-value">{activeCount}</div>
+              </div>
+              <div className="card">
+                <div className="card-label">并发数</div>
+                <div className="card-value">{status?.max_download_task ?? "-"}</div>
+              </div>
+            </section>
+
+            <section className="panel">
+              <h2>任务状态计数</h2>
+              {status && Object.keys(status.task_counts).length > 0 ? (
+                <div className="toolbar">
+                  {Object.entries(status.task_counts).map(([key, value]) => (
+                    <span key={key} className="pill">
+                      {statusLabel(key)}: {value}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div className="empty">暂无任务记录</div>
+              )}
+            </section>
+
+            <section className="panel">
+              <h2>当前下载</h2>
+              <DownloadTable items={downloads.slice(0, 20)} />
+            </section>
+          </>
+        )}
+
+        {tab === "downloads" && (
+          <section className="panel">
+            <h2>下载列表</h2>
+            <div className="toolbar">
+              {[
+                ["all", "全部"],
+                ["downloading", "下载中"],
+                ["failed", "失败"],
+                ["skipped", "已跳过"],
+                ["success", "成功"],
+              ].map(([value, label]) => (
+                <button
+                  key={value}
+                  className={`subtab-btn ${downloadFilter === value ? "active" : ""}`}
+                  onClick={() => setDownloadFilter(value)}
+                >
+                  {label}
+                </button>
               ))}
-            </select>
-          </label>
-        </section>
-      )}
+              <span className="topbar-spacer" />
+              <span className="muted">
+                共 {filteredDownloads.length} 条（含本次运行的历史记录）
+              </span>
+            </div>
+            <DownloadTable items={filteredDownloads} />
+          </section>
+        )}
 
-      <h2>任务</h2>
-      <table width="100%" border={1} cellPadding={6}>
+        {tab === "tasks" && (
+          <section className="panel">
+            <h2>持久化任务</h2>
+            <div className="toolbar">
+              <select
+                className="select"
+                value={taskStatusFilter}
+                onChange={(e) => setTaskStatusFilter(e.target.value)}
+              >
+                <option value="">全部状态</option>
+                <option value="running">进行中</option>
+                <option value="pending">等待中</option>
+                <option value="success">成功</option>
+                <option value="failed">失败</option>
+                <option value="skipped">已跳过</option>
+              </select>
+              <input
+                className="input"
+                placeholder="chat_id"
+                value={taskChatFilter}
+                onChange={(e) => setTaskChatFilter(e.target.value)}
+              />
+              <button className="btn" onClick={refreshTasks}>
+                查询
+              </button>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>任务键</th>
+                    <th>类型</th>
+                    <th>频道</th>
+                    <th>状态</th>
+                    <th>总数</th>
+                    <th>成功</th>
+                    <th>失败</th>
+                    <th>跳过</th>
+                    <th>错误</th>
+                    <th>创建时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tasks.map((t) => (
+                    <tr key={t.id}>
+                      <td>{t.id}</td>
+                      <td>{t.task_key ?? "-"}</td>
+                      <td>{t.task_type}</td>
+                      <td>{t.chat_id}</td>
+                      <td>
+                        <StatusBadge status={t.status} />
+                      </td>
+                      <td>{t.total_count ?? "-"}</td>
+                      <td>{t.success_count ?? "-"}</td>
+                      <td>{t.failed_count ?? "-"}</td>
+                      <td>{t.skipped_count ?? "-"}</td>
+                      <td>{t.error ?? "-"}</td>
+                      <td>{formatTime(t.created_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {tasks.length === 0 && <div className="empty">暂无任务</div>}
+            </div>
+          </section>
+        )}
+
+        {tab === "history" && (
+          <section className="panel">
+            <h2>下载历史</h2>
+            <div className="toolbar">
+              <select
+                className="select"
+                value={historyStatusFilter}
+                onChange={(e) => setHistoryStatusFilter(e.target.value)}
+              >
+                <option value="">全部状态</option>
+                <option value="success">成功</option>
+                <option value="failed">失败</option>
+                <option value="skipped">已跳过</option>
+              </select>
+              <input
+                className="input"
+                placeholder="chat_id"
+                value={historyChatFilter}
+                onChange={(e) => setHistoryChatFilter(e.target.value)}
+              />
+              <button className="btn" onClick={refreshHistory}>
+                查询
+              </button>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>频道</th>
+                    <th>消息 ID</th>
+                    <th>文件名</th>
+                    <th>类型</th>
+                    <th>大小</th>
+                    <th>状态</th>
+                    <th>时间</th>
+                    <th>指纹</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map((h) => (
+                    <tr key={h.id}>
+                      <td>{h.chat_id}</td>
+                      <td>{h.message_id}</td>
+                      <td className="filename">{h.file_name ?? "-"}</td>
+                      <td>{h.media_type ?? "-"}</td>
+                      <td>{formatBytes(h.file_size)}</td>
+                      <td>
+                        <StatusBadge status={h.status} />
+                      </td>
+                      <td>{formatTime(h.created_at)}</td>
+                      <td>
+                        {h.file_unique_id ? (
+                          <button
+                            className="btn small danger"
+                            onClick={() => removeFingerprint(h)}
+                          >
+                            移除指纹
+                          </button>
+                        ) : (
+                          "-"
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {history.length === 0 && <div className="empty">暂无历史记录</div>}
+            </div>
+          </section>
+        )}
+
+        {tab === "packages" && (
+          <>
+            <section className="panel">
+              <h2>触发频道扫描</h2>
+              <div className="form-grid">
+                <div className="field">
+                  <label>频道 chat_id *</label>
+                  <input
+                    className="input"
+                    value={scanChatId}
+                    onChange={(e) => setScanChatId(e.target.value)}
+                    placeholder="例如 -1001234567890"
+                  />
+                </div>
+                <div className="field">
+                  <label>扫描条数上限（0 为不限）</label>
+                  <input
+                    className="input"
+                    value={scanLimit}
+                    onChange={(e) => setScanLimit(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>包类型</label>
+                  <select
+                    className="select"
+                    value={scanType}
+                    onChange={(e) => setScanType(e.target.value)}
+                  >
+                    <option value="channel">channel</option>
+                    <option value="comment">comment</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>标题（可选）</label>
+                  <input
+                    className="input"
+                    value={scanTitle}
+                    onChange={(e) => setScanTitle(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={scanIncremental}
+                      onChange={(e) => setScanIncremental(e.target.checked)}
+                    />
+                    增量扫描
+                  </label>
+                </div>
+                <div className="field">
+                  <button
+                    className="btn primary"
+                    onClick={submitScan}
+                    disabled={scanning}
+                  >
+                    {scanning ? "提交中..." : "开始扫描"}
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section className="panel">
+              <h2>资源包</h2>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>频道</th>
+                      <th>标题</th>
+                      <th>类型</th>
+                      <th>条目</th>
+                      <th>总大小</th>
+                      <th>状态</th>
+                      <th>更新时间</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {packages.map((p) => (
+                      <tr key={p.id}>
+                        <td>{p.id}</td>
+                        <td>{p.chat_id}</td>
+                        <td className="filename">{p.title ?? "-"}</td>
+                        <td>{p.package_type}</td>
+                        <td>{p.total_items ?? "-"}</td>
+                        <td>{formatBytes(p.total_size)}</td>
+                        <td>
+                          <StatusBadge status={p.status} />
+                        </td>
+                        <td>{formatTime(p.updated_at)}</td>
+                        <td>
+                          <button
+                            className="btn small"
+                            onClick={() => loadPackageItems(p)}
+                          >
+                            查看条目
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {packages.length === 0 && (
+                  <div className="empty">暂无资源包，先触发一次扫描</div>
+                )}
+              </div>
+            </section>
+
+            {selectedPackage && (
+              <section className="panel">
+                <h2>
+                  资源包 #{selectedPackage.id} 条目
+                  <span className="muted">（{selectedPackage.title ?? "-"}）</span>
+                </h2>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>消息 ID</th>
+                        <th>文件名</th>
+                        <th>类型</th>
+                        <th>大小</th>
+                        <th>已下载</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {packageItems.map((item) => (
+                        <tr key={item.id}>
+                          <td>{item.message_id}</td>
+                          <td className="filename">{item.file_name ?? "-"}</td>
+                          <td>{item.media_type ?? "-"}</td>
+                          <td>{formatBytes(item.file_size)}</td>
+                          <td>{item.downloaded ? "是" : "否"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {packageItems.length === 0 && (
+                    <div className="empty">该资源包暂无条目</div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            <section className="panel">
+              <h2>关键词规则</h2>
+              <div className="form-grid" style={{ marginBottom: 12 }}>
+                <div className="field">
+                  <label>分组名 *</label>
+                  <input
+                    className="input"
+                    value={ruleGroup}
+                    onChange={(e) => setRuleGroup(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>必须关键词（逗号分隔）</label>
+                  <input
+                    className="input"
+                    value={ruleRequired}
+                    onChange={(e) => setRuleRequired(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>包含关键词（逗号分隔）</label>
+                  <input
+                    className="input"
+                    value={ruleInclude}
+                    onChange={(e) => setRuleInclude(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>排除关键词（逗号分隔）</label>
+                  <input
+                    className="input"
+                    value={ruleExclude}
+                    onChange={(e) => setRuleExclude(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <button className="btn primary" onClick={addRule}>
+                    添加规则
+                  </button>
+                </div>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>分组名</th>
+                      <th>必须</th>
+                      <th>包含</th>
+                      <th>排除</th>
+                      <th>启用</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rules.map((r) => (
+                      <tr key={r.id}>
+                        <td>{r.id}</td>
+                        <td>{r.group_name}</td>
+                        <td>{r.required_keywords.join(", ") || "-"}</td>
+                        <td>{r.include_keywords.join(", ") || "-"}</td>
+                        <td>{r.exclude_keywords.join(", ") || "-"}</td>
+                        <td>{r.enabled ? "是" : "否"}</td>
+                        <td>
+                          <button
+                            className="btn small danger"
+                            onClick={() => removeRule(r.id)}
+                          >
+                            删除
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {rules.length === 0 && <div className="empty">暂无关键词规则</div>}
+              </div>
+            </section>
+          </>
+        )}
+
+        {tab === "config" && (
+          <section className="panel">
+            <h2>运行配置（脱敏）</h2>
+            {config ? (
+              <div className="kv-grid">
+                {Object.entries(config).map(([key, value]) => (
+                  <div className="kv-row" key={key}>
+                    <span className="kv-key">{key}</span>
+                    <span>
+                      {typeof value === "object"
+                        ? JSON.stringify(value)
+                        : String(value)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty">加载中...</div>
+            )}
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function DownloadTable({ items }: { items: DownloadItem[] }) {
+  return (
+    <div className="table-wrap">
+      <table>
         <thead>
-          <tr><th>ID</th><th>类型</th><th>频道</th><th>状态</th><th>创建时间</th></tr>
+          <tr>
+            <th>频道</th>
+            <th>消息 ID</th>
+            <th>文件名</th>
+            <th>总大小</th>
+            <th>进度</th>
+            <th>速度</th>
+            <th>状态</th>
+          </tr>
         </thead>
         <tbody>
-          {tasks.map((t) => (
-            <tr key={t.id}>
-              <td>{t.task_key ?? t.id}</td>
-              <td>{t.task_type}</td>
-              <td>{t.chat_id}</td>
-              <td>{t.status}</td>
-              <td>{t.created_at}</td>
+          {items.map((item) => (
+            <tr key={`${item.chat_id}-${item.message_id}`}>
+              <td>{item.chat_id}</td>
+              <td>{item.message_id}</td>
+              <td className="filename">{item.file_name ?? "-"}</td>
+              <td>{formatBytes(item.total_size)}</td>
+              <td>
+                <div className="toolbar" style={{ marginBottom: 0 }}>
+                  <ProgressBar value={item.progress} />
+                  <span className="muted">{item.progress}%</span>
+                </div>
+              </td>
+              <td>{item.status === "downloading" ? formatSpeed(item.download_speed) : "-"}</td>
+              <td>
+                <StatusBadge status={item.status} />
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
-
-      <h2>下载历史</h2>
-      <table width="100%" border={1} cellPadding={6}>
-        <thead>
-          <tr><th>频道</th><th>消息</th><th>文件</th><th>状态</th><th>时间</th></tr>
-        </thead>
-        <tbody>
-          {history.map((h) => (
-            <tr key={h.id}>
-              <td>{h.chat_id}</td>
-              <td>{h.message_id}</td>
-              <td>{h.file_name}</td>
-              <td>{h.status}</td>
-              <td>{h.created_at}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </main>
+      {items.length === 0 && <div className="empty">暂无下载记录</div>}
+    </div>
   );
 }

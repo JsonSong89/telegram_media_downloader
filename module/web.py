@@ -18,10 +18,12 @@ from flask import (
     Flask,
     Response,
     jsonify,
+    redirect,
     render_template,
     request,
     send_from_directory,
     stream_with_context,
+    url_for,
 )
 from flask_login import LoginManager, UserMixin, login_required, login_user
 from sqlalchemy import func, select
@@ -66,6 +68,14 @@ _flask_app.config.update(
 _login_manager = LoginManager()
 _login_manager.login_view = "login"
 _login_manager.init_app(_flask_app)
+
+
+@_login_manager.unauthorized_handler
+def _unauthorized_handler():
+    """Return JSON 401 for API calls, redirect to login for pages."""
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "unauthorized"}), 401
+    return redirect(url_for("login", next=request.path))
 web_login_users: dict = {}
 deAesCrypt = AesBase64("1234123412ABCDEF", "ABCDEF1234123412")
 _app: Optional[Application] = None
@@ -205,10 +215,22 @@ def login():
     return render_template("login.html")
 
 
+def _serve_spa():
+    """Serve built React SPA when available."""
+    spa_dir = os.path.join(_flask_app.root_path, "static", "spa")
+    index_file = os.path.join(spa_dir, "index.html")
+    if not os.path.exists(index_file):
+        return None
+    return send_from_directory(spa_dir, "index.html")
+
+
 @_flask_app.route("/")
 @login_required
 def index():
     """Index html"""
+    spa = _serve_spa()
+    if spa is not None:
+        return spa
     return render_template(
         "index.html",
         download_state=(
@@ -264,7 +286,10 @@ def get_download_list():
     result = "["
     for chat_id, messages in download_result.items():
         for idx, value in messages.items():
-            is_already_down = value["down_byte"] == value["total_size"]
+            total_size = value.get("total_size") or 0
+            is_already_down = value.get("status") == "success"
+            if not is_already_down and total_size:
+                is_already_down = value["down_byte"] == total_size
 
             if already_down and not is_already_down:
                 continue
@@ -272,6 +297,10 @@ def get_download_list():
             if result != "[":
                 result += ","
             download_speed = format_byte(value["download_speed"]) + "/s"
+            total_size = value.get("total_size") or 0
+            down_byte = value.get("down_byte") or 0
+            progress = round(down_byte / total_size * 100, 1) if total_size else 0
+            status = value.get("status", "downloading")
             result += (
                 '{ "chat":"'
                 + f"{chat_id}"
@@ -280,13 +309,15 @@ def get_download_list():
                 + '", "filename":"'
                 + os.path.basename(value["file_name"])
                 + '", "total_size":"'
-                + f'{format_byte(value["total_size"])}'
+                + f'{format_byte(total_size)}'
                 + '" ,"download_progress":"'
             )
             result += (
-                f'{round(value["down_byte"] / value["total_size"] * 100, 1)}'
+                f'{progress}'
                 + '" ,"download_speed":"'
                 + download_speed
+                + '" ,"status":"'
+                + status
                 + '" ,"save_path":"'
                 + value["file_name"].replace("\\", "/")
                 + '"}'
@@ -514,10 +545,60 @@ def api_events():
 @login_required
 def spa_index():
     """Serve built React SPA entry."""
-    spa_dir = os.path.join(_flask_app.root_path, "static", "spa")
-    if not os.path.exists(os.path.join(spa_dir, "index.html")):
+    spa = _serve_spa()
+    if spa is None:
         return jsonify({"error": "SPA not built; run cd web && npm run build"}), 404
-    return send_from_directory(spa_dir, "index.html")
+    return spa
+
+
+@_flask_app.route("/api/downloads")
+@login_required
+def api_downloads():
+    """Return tracked download entries with live progress and status."""
+    items = []
+    for chat_id, messages in get_download_result().items():
+        for message_id, value in messages.items():
+            total_size = value.get("total_size") or 0
+            down_byte = value.get("down_byte") or 0
+            items.append(
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "file_name": value.get("file_name"),
+                    "total_size": total_size,
+                    "down_byte": down_byte,
+                    "progress": round(down_byte / total_size * 100, 1)
+                    if total_size
+                    else 0,
+                    "download_speed": value.get("download_speed", 0),
+                    "status": value.get("status", "downloading"),
+                    "task_id": value.get("task_id"),
+                    "start_time": value.get("start_time"),
+                }
+            )
+    status_order = {"downloading": 0, "failed": 1, "skipped": 2, "success": 3}
+    items.sort(
+        key=lambda item: (
+            status_order.get(item["status"], 9),
+            item["start_time"] or 0,
+        )
+    )
+    return jsonify({"items": items})
+
+
+@_flask_app.route("/api/download-state", methods=["POST"])
+@login_required
+def api_download_state():
+    """Pause or resume downloads."""
+    data = request.get_json(silent=True) or {}
+    state = data.get("state")
+    if state == "pause":
+        set_download_state(DownloadState.StopDownload)
+    elif state == "continue":
+        set_download_state(DownloadState.Downloading)
+    else:
+        return jsonify({"error": "state must be pause or continue"}), 400
+    return jsonify({"state": get_download_state().name})
 
 
 @_flask_app.route("/api/packages")

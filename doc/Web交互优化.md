@@ -78,10 +78,28 @@
 - `GET/POST /api/concurrency`：读取/调整并发（1–6，调用 `app.set_concurrency` 动态增删 worker）
 - `GET /api/config`：脱敏配置（语言/路径/媒体类型/并发/去重开关等）
 - `GET /api/events`：SSE 实时状态流（速度/状态/冷却限速，2s 推送）
-- `GET /app`：托管构建后的 React SPA（`web/` 源码，`npm install && npm run build` 已验证通过，产物提交到 `module/static/spa`）
+- `GET /api/downloads`：本次运行内存中的下载条目（进度/速度/状态：downloading/success/failed/skipped）
+- `POST /api/download-state`：暂停/继续下载（`{"state":"pause"|"continue"}`）
+- `GET /api/packages`、`GET /api/packages/<id>/items`、`GET /api/scan-state`、
+  `GET/POST /api/keyword-rules`、`DELETE /api/keyword-rules/<id>`：资源包与关键词规则
 - `POST /api/packages/scan`：Web 触发频道资源包扫描（后台调度，重复扫描 409）
-- 现有 `/login`、`/`、`/get_download_status`、`/set_download_state`、`/get_app_version`、
-  `/get_download_list` 保留兼容旧模板；SPA 构建产物已提交，访问 `/app` 即可
+- `GET /app`（及 `/`）：托管构建后的 React SPA（`web/` 源码，`npm install && npm run build` 已验证通过，产物提交到 `module/static/spa`）；
+  `/` 在 SPA 已构建时直接渲染 SPA，未构建时回退旧 layui 模板
+- 未登录访问 `/api/*` 返回 JSON 401（页面访问仍重定向 `/login`），SPA 收到 401 自动跳登录页
+- 旧接口 `/get_download_status`、`/set_download_state`、`/get_app_version`、
+  `/get_download_list` 保留兼容；`/get_download_list` 新增 `status` 字段，旧模板表格新增“状态”列
+
+## 5.2 SPA 页面（已落地）
+
+`web/src/App.tsx`（深色响应式样式 `web/src/styles.css`，无额外 UI 依赖）：
+
+- 顶栏：运行/暂停状态、总速度、活跃下载数、并发数下拉（实时调 `/api/concurrency`）、暂停/继续按钮
+- 概览：状态卡片、冷却/静默限速横幅、任务状态计数、当前下载（进度条/速度/状态）
+- 下载：按状态筛选（全部/下载中/失败/已跳过/成功），显示进度、速度、状态
+- 任务：`/api/tasks` 分页查询，支持状态/频道过滤
+- 历史：`/api/history` 查询，支持状态/频道过滤与移除去重指纹
+- 资源包：触发频道扫描、资源包列表/条目查看、关键词规则增删
+- 配置：`/api/config` 脱敏配置展示
 
 ## 6. 待定
 
@@ -107,3 +125,6 @@
 - 2026-12-18：配置页数据源明确为 `config.yaml`（yaml 只放配置，动态状态在 MySQL）。
 - 2026-12-18：落地 Web 后端 JSON API（status/tasks/history/fingerprints/concurrency/config）
   与安全加固（secret_key/哈希口令/限流/SameSite/同源/脱敏）；React SPA 前端待搭建。
+- 2026-12-18：下载列表增加状态字段（`module/download_stat.py` 记录 downloading/success/failed/skipped，
+  旧模板与 SPA 均展示）；新增 `/api/downloads`、`/api/download-state` 与 API 401 JSON；
+  SPA 扩展为概览/下载/任务/历史/资源包/配置六个页面，`/` 默认渲染 SPA。

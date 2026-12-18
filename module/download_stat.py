@@ -46,6 +46,22 @@ def set_download_state(state: DownloadState):
     _download_state = state
 
 
+def set_download_result_status(chat_id, message_id: int, status: str) -> None:
+    """Update tracked status for a download entry.
+
+    status is one of: downloading, success, failed, skipped.
+    """
+    messages = _download_result.get(chat_id)
+    if not messages:
+        return
+    entry = messages.get(message_id)
+    if not entry:
+        return
+    entry["status"] = status
+    if status != "downloading":
+        entry["download_speed"] = 0
+
+
 async def update_download_status(
     down_byte: int,
     total_size: int,
@@ -102,6 +118,7 @@ async def update_download_status(
         _download_result[chat_id][message_id]["down_byte"] = down_byte
         _download_result[chat_id][message_id]["end_time"] = end_time
         _download_result[chat_id][message_id]["download_speed"] = download_speed
+        _download_result[chat_id][message_id]["status"] = "downloading"
         _download_result[chat_id][message_id][
             "each_second_total_download"
         ] = each_second_total_download
@@ -116,6 +133,7 @@ async def update_download_status(
             "download_speed": down_byte / (cur_time - start_time),
             "each_second_total_download": each_second_total_download,
             "task_id": node.task_id,
+            "status": "downloading",
         }
         _total_download_size += down_byte
 

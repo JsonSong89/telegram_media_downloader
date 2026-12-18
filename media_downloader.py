@@ -29,7 +29,10 @@ from module.task_store import (
     update_task_status,
     upsert_task,
 )
-from module.download_stat import update_download_status
+from module.download_stat import (
+    set_download_result_status,
+    update_download_status,
+)
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.pyrogram_extension import (
@@ -564,6 +567,9 @@ async def download_task(
         app.set_download_id(node, message.id, download_status)
 
     node.download_status[message.id] = download_status
+    set_download_result_status(
+        node.chat_id, message.id, _task_status_from_download(download_status)
+    )
     _record_download_result(node, message, download_status, file_name)
 
     file_size = os.path.getsize(file_name) if file_name else 0

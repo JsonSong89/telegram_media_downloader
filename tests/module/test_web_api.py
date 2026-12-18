@@ -9,6 +9,11 @@ import module.web as web_module
 from module.app import Application
 from module.database import MysqlConfig, init_database, reset_database
 from module.models import DownloadHistory, MediaFingerprint, Task
+from module.download_stat import (
+    DownloadState,
+    _download_result,
+    set_download_result_status,
+)
 from module.throttle import throttle
 
 
@@ -32,6 +37,7 @@ class WebApiTestCase(unittest.TestCase):
         web_module._login_failures.clear()  # pylint: disable=protected-access
         self.client = web_module.get_flask_app().test_client()
         throttle.reset()
+        _download_result.clear()  # pylint: disable=protected-access
 
     def tearDown(self):
         reset_database()
@@ -118,6 +124,34 @@ class WebApiTestCase(unittest.TestCase):
             headers={"Origin": "http://localhost"},
         )
         self.assertEqual(resp.status_code, 200)
+
+    def test_downloads_status_and_state(self):
+        _download_result[123] = {
+            1: {
+                "down_byte": 50,
+                "total_size": 100,
+                "file_name": "a.mp4",
+                "download_speed": 10,
+                "status": "downloading",
+                "task_id": "1220-1",
+                "start_time": 1.0,
+            }
+        }
+        set_download_result_status(123, 1, "failed")
+        resp = self.client.get("/api/downloads")
+        self.assertEqual(resp.status_code, 200)
+        items = resp.get_json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "failed")
+        self.assertEqual(items[0]["progress"], 50.0)
+        self.assertEqual(items[0]["download_speed"], 0)
+        resp = self.client.post("/api/download-state", json={"state": "pause"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["state"], DownloadState.StopDownload.name)
+        resp = self.client.post("/api/download-state", json={"state": "continue"})
+        self.assertEqual(resp.get_json()["state"], DownloadState.Downloading.name)
+        resp = self.client.post("/api/download-state", json={"state": "bad"})
+        self.assertEqual(resp.status_code, 400)
 
     def test_login_rate_limit(self):
         web_module._flask_app.config["LOGIN_DISABLED"] = False  # pylint: disable=protected-access
