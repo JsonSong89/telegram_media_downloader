@@ -6,10 +6,19 @@ from typing import Any, Dict, Iterable, List, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from module.models import ChatProgress, DownloadHistory, MediaFingerprint
+from module.models import (
+    ChatProgress,
+    DownloadHistory,
+    KeywordRule,
+    MediaFingerprint,
+    Package,
+    PackageItem,
+    ScanState,
+)
 
 
 def _utcnow() -> datetime:
+    """Return naive UTC now."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
@@ -170,9 +179,6 @@ def upsert_package(
     status: Optional[str] = None,
 ) -> "Package":
     """Create or update a resource package."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import Package
-
     session.flush()
     row = session.scalars(
         select(Package).where(
@@ -210,9 +216,6 @@ def upsert_package_item(
     file_size: int = 0,
 ) -> "PackageItem":
     """Insert a package item idempotently."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import PackageItem
-
     session.flush()
     row = session.scalars(
         select(PackageItem).where(
@@ -245,9 +248,6 @@ def upsert_package_item(
 
 def refresh_package_totals(session: Session, package_id: int) -> "Package":
     """Recalculate package item count/size."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import Package, PackageItem
-
     session.flush()
     row = session.get(Package, package_id)
     if row is None:
@@ -271,9 +271,6 @@ def list_packages(
     offset: int = 0,
 ):
     """List resource packages with filters."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import Package
-
     stmt = select(Package)
     if chat_id is not None:
         stmt = stmt.where(Package.chat_id == chat_id)
@@ -287,9 +284,6 @@ def list_packages(
 
 def get_package_items(session: Session, package_id: int, limit: int = 500):
     """List items of a package."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import PackageItem
-
     stmt = (
         select(PackageItem)
         .where(PackageItem.package_id == package_id)
@@ -308,9 +302,6 @@ def update_scan_state(
     error: Optional[str] = None,
 ) -> "ScanState":
     """Upsert per-chat scan cursor/status."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import ScanState
-
     session.flush()
     row = session.scalars(
         select(ScanState).where(ScanState.chat_id == chat_id)
@@ -331,9 +322,6 @@ def update_scan_state(
 
 def get_scan_state(session: Session, chat_id: int) -> Optional[dict]:
     """Return scan state dict for a chat."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import ScanState
-
     row = session.scalars(
         select(ScanState).where(ScanState.chat_id == chat_id)
     ).first()
@@ -359,9 +347,6 @@ def save_keyword_rule(
     rule_id: Optional[int] = None,
 ) -> "KeywordRule":
     """Create or update a keyword monitoring rule."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import KeywordRule
-
     row = session.get(KeywordRule, rule_id) if rule_id else None
     if row is None:
         row = KeywordRule(group_name=group_name)
@@ -377,17 +362,11 @@ def save_keyword_rule(
 
 def list_keyword_rules(session: Session):
     """List keyword rules."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import KeywordRule
-
     return list(session.scalars(select(KeywordRule).order_by(KeywordRule.id)).all())
 
 
 def delete_keyword_rule(session: Session, rule_id: int) -> bool:
     """Delete a keyword rule by id."""
-    # pylint: disable=import-outside-toplevel
-    from module.models import KeywordRule
-
     row = session.get(KeywordRule, rule_id)
     if row is None:
         return False

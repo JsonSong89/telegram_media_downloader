@@ -35,7 +35,9 @@ class Throttle:
         """Whether global cooldown is active."""
         return self.remaining_cooldown() > 0
 
-    def record_speed(self, speed_bps: float, now: Optional[float] = None) -> Optional[str]:
+    def record_speed(
+        self, speed_bps: float, now: Optional[float] = None
+    ) -> Optional[str]:
         """Record download speed; return event name on state transitions."""
         now = now if now is not None else time.time()
         if speed_bps < LOW_SPEED_THRESHOLD:

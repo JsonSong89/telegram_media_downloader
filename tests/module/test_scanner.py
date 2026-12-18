@@ -100,6 +100,8 @@ class ScannerTestCase(unittest.TestCase):
         with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
             asyncio.run(scan_chat_package(client, 123, incremental=False))
         app = SimpleNamespace()
+        app.client = object()
+        app.loop = mock.MagicMock()
         web_module._app = app  # pylint: disable=protected-access
         web_module._flask_app.config["LOGIN_DISABLED"] = True  # pylint: disable=protected-access
         web_module._flask_app.config["TESTING"] = True  # pylint: disable=protected-access
@@ -121,5 +123,14 @@ class ScannerTestCase(unittest.TestCase):
             rule_id = resp.get_json()["id"]
             resp = flask_client.delete(f"/api/keyword-rules/{rule_id}")
             self.assertTrue(resp.get_json()["deleted"])
+            with mock.patch("module.web._start_scan_task") as start_mock:
+                resp = flask_client.post(
+                    "/api/packages/scan", json={"chat_id": 123, "limit": 10}
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertTrue(resp.get_json()["started"])
+                self.assertEqual(start_mock.call_args.kwargs["chat_id"], 123)
+            resp = flask_client.post("/api/packages/scan", json={})
+            self.assertEqual(resp.status_code, 400)
         finally:
             web_module._app = None  # pylint: disable=protected-access

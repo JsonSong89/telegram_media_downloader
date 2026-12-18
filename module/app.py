@@ -305,7 +305,7 @@ class ChatDownloadConfig:
         self.ids_to_retry_dict: dict = {}
 
         # need storage
-        self.download_filter: str = None
+        self.download_filter: Optional[str] = None
         self.ids_to_retry: list = []
         self.last_read_message_id = 0
         self.total_task: int = 0
@@ -425,6 +425,7 @@ class Application:
         self.mysql_config: Optional[MysqlConfig] = None
         self.enable_global_dedup: bool = False
         self.set_concurrency: Optional[Callable] = None
+        self.client = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
         self.loop = asyncio.new_event_loop()
@@ -936,7 +937,7 @@ class Application:
                 _yaml.dump(self.app_data, yaml_file)
 
     def load_state_from_database(self) -> bool:
-        """Load dynamic progress/retry state from MySQL and override yaml bootstrap values."""
+        """Load dynamic progress/retry state from MySQL (overrides yaml bootstrap)."""
         try:
             database = get_database()
         except DatabaseError:

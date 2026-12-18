@@ -78,9 +78,10 @@
 - `GET/POST /api/concurrency`：读取/调整并发（1–6，调用 `app.set_concurrency` 动态增删 worker）
 - `GET /api/config`：脱敏配置（语言/路径/媒体类型/并发/去重开关等）
 - `GET /api/events`：SSE 实时状态流（速度/状态/冷却限速，2s 推送）
-- `GET /app`：托管构建后的 React SPA（`web/` 源码骨架已建，构建产物输出到 `module/static/spa`）
+- `GET /app`：托管构建后的 React SPA（`web/` 源码，`npm install && npm run build` 已验证通过，产物提交到 `module/static/spa`）
+- `POST /api/packages/scan`：Web 触发频道资源包扫描（后台调度，重复扫描 409）
 - 现有 `/login`、`/`、`/get_download_status`、`/set_download_state`、`/get_app_version`、
-  `/get_download_list` 保留兼容旧模板；SPA 需 `cd web && npm install && npm run build` 后访问 `/app`（前端依赖安装/构建尚未验证）
+  `/get_download_list` 保留兼容旧模板；SPA 构建产物已提交，访问 `/app` 即可
 
 ## 6. 待定
 

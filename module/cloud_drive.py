@@ -124,6 +124,7 @@ class CloudDrive:
                         transferred_match = re.search(pattern, s)
 
                         if transferred_match:
+                            func = None
                             if progress_callback:
                                 func = functools.partial(
                                     progress_callback,
@@ -135,7 +136,7 @@ class CloudDrive:
                                     *progress_args,
                                 )
 
-                            if inspect.iscoroutinefunction(progress_callback):
+                            if func and inspect.iscoroutinefunction(progress_callback):
                                 await func()
 
             await proc.wait()

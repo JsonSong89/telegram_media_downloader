@@ -96,7 +96,9 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
         backup_path = download_path + ".bak"
         try:
             os.replace(download_path, backup_path)
-            logger.warning(f"{_t('Media downloaded with wrong size')} -> backup: {backup_path}")
+            logger.warning(
+                f"{_t('Media downloaded with wrong size')} -> backup: {backup_path}"
+            )
         except OSError:
             if os.path.exists(download_path):
                 os.remove(download_path)
@@ -122,6 +124,7 @@ def _move_to_download_path(temp_download_path: str, download_path: str):
 
 
 def _message_job_key(node: TaskNode, message_id: int) -> str:
+    """Build durable task_key for one message job."""
     task_id = str(node.task_id or "")
     if task_id:
         return f"{task_id}:{message_id}"
@@ -129,6 +132,7 @@ def _message_job_key(node: TaskNode, message_id: int) -> str:
 
 
 def _task_status_from_download(status: DownloadStatus) -> str:
+    """Map DownloadStatus to persisted task status."""
     if status is DownloadStatus.SuccessDownload:
         return "success"
     if status is DownloadStatus.SkipDownload:
@@ -139,6 +143,7 @@ def _task_status_from_download(status: DownloadStatus) -> str:
 
 
 def _persist_message_job(node: TaskNode, message: pyrogram.types.Message) -> None:
+    """Persist a queued message download job as running."""
     try:
         database = get_database()
     except DatabaseError:
@@ -160,6 +165,7 @@ def _persist_message_job(node: TaskNode, message: pyrogram.types.Message) -> Non
 
 
 def _mark_message_job_pending(node: TaskNode, message_id: int) -> None:
+    """Reset a FloodWait message job back to pending."""
     try:
         database = get_database()
     except DatabaseError:
@@ -176,6 +182,7 @@ def _mark_message_job_pending(node: TaskNode, message_id: int) -> None:
 def _finish_message_job(
     node: TaskNode, message_id: int, status: DownloadStatus
 ) -> None:
+    """Update persisted message job status after processing."""
     try:
         database = get_database()
     except DatabaseError:
@@ -193,6 +200,7 @@ def _finish_message_job(
 
 
 def _recover_tasks_on_startup() -> None:
+    """Reset unfinished persisted tasks on startup."""
     try:
         database = get_database()
     except DatabaseError:
@@ -209,6 +217,7 @@ def _recover_tasks_on_startup() -> None:
 
 
 def _claim_next_pending_job():
+    """Claim one pending message job from the database."""
     try:
         database = get_database()
     except DatabaseError:
@@ -224,6 +233,7 @@ def _claim_next_pending_job():
 
 
 def _mark_job_failed(task_key: str, error: str) -> None:
+    """Mark a persisted job failed with error message."""
     try:
         database = get_database()
     except DatabaseError:
@@ -279,7 +289,8 @@ def _extract_media_info(message: pyrogram.types.Message):
     return None, None
 
 
-def _fingerprint_exists(file_unique_id: str) -> bool:
+def _fingerprint_exists(file_unique_id: Optional[str]) -> bool:
+    """Check whether file_unique_id already archived (global dedup)."""
     if not file_unique_id:
         return False
     try:
@@ -296,6 +307,7 @@ def _record_download_result(
     download_status: DownloadStatus,
     file_name: Optional[str],
 ):
+    """Persist download history and dedup fingerprint."""
     try:
         database = get_database()
     except DatabaseError:
@@ -323,7 +335,7 @@ def _record_download_result(
                 file_size=file_size,
                 file_unique_id=file_unique_id,
                 local_path=file_name,
-                task_id=node.task_id or None,
+                task_id=str(node.task_id) if node.task_id else None,
             )
             if download_status is DownloadStatus.SuccessDownload and file_unique_id:
                 add_fingerprint(
@@ -953,6 +965,7 @@ def main():
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
         app.loop.run_until_complete(start_server(client))
+        app.client = client
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         app.loop.create_task(download_all_chat(client))

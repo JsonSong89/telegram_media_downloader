@@ -7,6 +7,7 @@ from loguru import logger
 from module.database import DatabaseError, get_database
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.repository import (
+    get_scan_state,
     refresh_package_totals,
     update_scan_state,
     upsert_package,
@@ -57,8 +58,6 @@ async def scan_chat_package(
 
     if incremental and not offset_id:
         with database.session() as session:
-            from module.repository import get_scan_state  # pylint: disable=import-outside-toplevel
-
             state = get_scan_state(session, chat_id)
             if state:
                 offset_id = state["last_scanned_message_id"]

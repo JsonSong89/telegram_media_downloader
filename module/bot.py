@@ -752,16 +752,23 @@ def compute_caption_span(caption: str, filter_str: str):
     return idx, idx + get_utf16_length(filter_str or "")
 
 
+def _entity_overlaps(cur_start: int, cur_end: int, start: int, end: int) -> bool:
+    """Whether entity span overlaps target [start, end)."""
+    return (
+        (cur_start >= start and cur_end <= end)
+        or (cur_start < start < cur_end)
+        or (cur_start < end < cur_end)
+    )
+
+
 def select_caption_entities(entities, start_offset: int, end_offset: int):
     """Pure helper: select caption entities overlapping [start_offset, end_offset)."""
     selected = []
     for entity in entities or []:
         cur_start_offset = entity.offset
         cur_end_offset = entity.offset + entity.length
-        if (
-            (cur_start_offset >= start_offset and cur_end_offset <= end_offset)
-            or (cur_start_offset < start_offset and cur_end_offset > start_offset)
-            or (cur_start_offset < end_offset and cur_end_offset > end_offset)
+        if _entity_overlaps(
+            cur_start_offset, cur_end_offset, start_offset, end_offset
         ):
             selected.append(entity)
     selected.sort(key=lambda x: x.offset)
@@ -1091,6 +1098,7 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
                 message.from_user.id, err, reply_to_message_id=message.id
             )
             return
+    entity = None
     try:
         chat_id, _, _ = await parse_link(_bot.client, url)
         if chat_id:

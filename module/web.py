@@ -1,5 +1,6 @@
 """web ui for media download"""
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -8,6 +9,7 @@ import secrets
 import threading
 import time
 from collections import defaultdict
+from typing import Optional
 from urllib.parse import urlparse
 
 import json
@@ -27,7 +29,7 @@ from sqlalchemy import func, select
 import utils
 from module.app import Application
 from module.database import DatabaseError, get_database
-from module.models import DownloadHistory, MediaFingerprint, Task
+from module.models import MediaFingerprint, Task
 from module.repository import (
     delete_keyword_rule,
     get_download_history,
@@ -37,6 +39,7 @@ from module.repository import (
     list_packages,
     save_keyword_rule,
 )
+from module.scanner import scan_chat_package
 from module.throttle import throttle
 from module.download_stat import (
     DownloadState,
@@ -65,13 +68,15 @@ _login_manager.login_view = "login"
 _login_manager.init_app(_flask_app)
 web_login_users: dict = {}
 deAesCrypt = AesBase64("1234123412ABCDEF", "ABCDEF1234123412")
-_app: Application = None
+_app: Optional[Application] = None
+_scan_futures: dict = {}
 _login_failures: dict = defaultdict(list)
 _LOGIN_MAX_FAILURES = 5
 _LOGIN_WINDOW_SECONDS = 300
 
 
 def _password_matches(expected: str, supplied: str) -> bool:
+    """Compare supplied password with plain or sha256-hashed config value."""
     if expected.startswith("sha256:"):
         digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
         return hmac.compare_digest(expected[7:], digest)
@@ -79,6 +84,7 @@ def _password_matches(expected: str, supplied: str) -> bool:
 
 
 def _check_same_origin() -> bool:
+    """Reject cross-origin write requests when Origin/Referer is present."""
     if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
         return True
     source = request.headers.get("Origin") or request.headers.get("Referer")
@@ -292,12 +298,14 @@ def get_download_list():
 
 @_flask_app.before_request
 def _enforce_same_origin():
+    """Flask before_request hook for /api same-origin checks."""
     if request.path.startswith("/api/") and not _check_same_origin():
         return jsonify({"error": "cross-origin request rejected"}), 403
     return None
 
 
 def _db_session():
+    """Return a database session or None when DB unavailable."""
     try:
         database = get_database()
     except DatabaseError:
@@ -316,7 +324,7 @@ def api_status():
             rows = session.execute(
                 select(Task.status, func.count(Task.id)).group_by(Task.status)
             ).all()
-            task_counts = {status: count for status, count in rows}
+            task_counts = dict(rows)
     except Exception:  # pylint: disable=broad-except
         task_counts = {}
     return jsonify(
@@ -361,9 +369,15 @@ def api_tasks():
                     "failed_count": row.failed_count,
                     "skipped_count": row.skipped_count,
                     "error": row.error,
-                    "created_at": row.created_at.isoformat() if row.created_at else None,
-                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-                    "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+                    "created_at": row.created_at.isoformat()
+                    if row.created_at
+                    else None,
+                    "updated_at": row.updated_at.isoformat()
+                    if row.updated_at
+                    else None,
+                    "finished_at": row.finished_at.isoformat()
+                    if row.finished_at
+                    else None,
                 }
                 for row in session.scalars(stmt).all()
             ]
@@ -399,8 +413,12 @@ def api_history():
                     "error": row.error,
                     "task_id": row.task_id,
                     "local_path": row.local_path,
-                    "created_at": row.created_at.isoformat() if row.created_at else None,
-                    "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+                    "created_at": row.created_at.isoformat()
+                    if row.created_at
+                    else None,
+                    "finished_at": row.finished_at.isoformat()
+                    if row.finished_at
+                    else None,
                 }
                 for row in rows
             ]
@@ -638,3 +656,55 @@ def api_delete_keyword_rule(rule_id):
     if not deleted:
         return jsonify({"deleted": False}), 404
     return jsonify({"deleted": True})
+
+
+def _start_scan_task(app: Application, **kwargs):
+    """Schedule a package scan coroutine on the app event loop."""
+    future = asyncio.run_coroutine_threadsafe(
+        scan_chat_package(getattr(app, "client", None), **kwargs), app.loop
+    )
+    _scan_futures[kwargs["chat_id"]] = future
+
+    def _cleanup(_):
+        _scan_futures.pop(kwargs["chat_id"], None)
+
+    future.add_done_callback(_cleanup)
+    return future
+
+
+@_flask_app.route("/api/packages/scan", methods=["POST"])
+@login_required
+def api_scan_package():
+    """Trigger a background channel scan into resource packages."""
+    if _app is None:
+        return jsonify({"error": "app not initialized"}), 503
+    data = request.get_json(silent=True) or {}
+    try:
+        chat_id = int(data.get("chat_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "chat_id required"}), 400
+    if getattr(_app, "client", None) is None:
+        return jsonify({"error": "telegram client not ready"}), 503
+    existing = _scan_futures.get(chat_id)
+    if existing is not None and not existing.done():
+        return jsonify({"started": False, "error": "scan already running"}), 409
+    try:
+        limit = int(data.get("limit", 0))
+        offset_id = int(data.get("offset_id", 0))
+        anchor_message_id = int(data.get("anchor_message_id", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "invalid numeric argument"}), 400
+    try:
+        _start_scan_task(
+            _app,
+            chat_id=chat_id,
+            title=data.get("title"),
+            limit=limit,
+            offset_id=offset_id,
+            package_type=data.get("package_type", "channel"),
+            anchor_message_id=anchor_message_id,
+            incremental=bool(data.get("incremental", True)),
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"started": False, "error": str(exc)}), 503
+    return jsonify({"started": True, "chat_id": chat_id})
