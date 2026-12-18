@@ -1,7 +1,6 @@
 """provide upload cloud drive"""
 import asyncio
 import functools
-import importlib
 import inspect
 import os
 import re
@@ -38,23 +37,10 @@ class CloudDriveConfig:
         self.upload_adapter = upload_adapter
         self.dir_cache: dict = {}  # for remote mkdir
         self.total_upload_success_file_count = 0
-        self.aligo = None
-
-    def pre_run(self):
-        """pre run init aligo"""
-        if self.enable_upload_file and self.upload_adapter == "aligo":
-            CloudDrive.init_upload_adapter(self)
 
 
 class CloudDrive:
     """rclone support"""
-
-    @staticmethod
-    def init_upload_adapter(drive_config: CloudDriveConfig):
-        """Initialize the upload adapter."""
-        if drive_config.upload_adapter == "aligo":
-            Aligo = importlib.import_module("aligo").Aligo
-            drive_config.aligo = Aligo()
 
     @staticmethod
     def rclone_mkdir(drive_config: CloudDriveConfig, remote_dir: str):
@@ -66,12 +52,6 @@ class CloudDrive:
             stderr=subprocess.STDOUT,
         ):
             pass
-
-    @staticmethod
-    def aligo_mkdir(drive_config: CloudDriveConfig, remote_dir: str):
-        """mkdir in remote by aligo"""
-        if drive_config.aligo and not drive_config.aligo.get_folder_by_path(remote_dir):
-            drive_config.aligo.create_folder(name=remote_dir, check_name_mode="refuse")
 
     @staticmethod
     def zip_file(local_file_path: str) -> str:
@@ -166,60 +146,6 @@ class CloudDrive:
         return upload_status
 
     @staticmethod
-    def aligo_upload_file(
-        drive_config: CloudDriveConfig, save_path: str, local_file_path: str
-    ):
-        """aliyun upload file"""
-        upload_status: bool = False
-        if not drive_config.aligo:
-            logger.warning("please config aligo! see README.md")
-            return False
-
-        try:
-            remote_dir = (
-                drive_config.remote_dir
-                + "/"
-                + os.path.dirname(local_file_path).replace(save_path, "")
-                + "/"
-            ).replace("\\", "/")
-
-            if not drive_config.dir_cache.get(remote_dir):
-                CloudDrive.aligo_mkdir(drive_config, remote_dir)
-                aligo_dir = drive_config.aligo.get_folder_by_path(remote_dir)
-                if aligo_dir:
-                    drive_config.dir_cache[remote_dir] = aligo_dir.file_id
-
-            zip_file_path: str = ""
-            file_paths = []
-            if drive_config.before_upload_file_zip:
-                zip_file_path = CloudDrive.zip_file(local_file_path)
-                file_paths.append(zip_file_path)
-            else:
-                file_paths.append(local_file_path)
-
-            res = drive_config.aligo.upload_files(
-                file_paths=file_paths,
-                parent_file_id=drive_config.dir_cache[remote_dir],
-                check_name_mode="refuse",
-            )
-
-            if len(res) > 0:
-                drive_config.total_upload_success_file_count += len(res)
-                if drive_config.after_upload_file_delete:
-                    os.remove(local_file_path)
-
-                if drive_config.before_upload_file_zip:
-                    os.remove(zip_file_path)
-
-                upload_status = True
-
-        except Exception as e:
-            logger.error(f"{e.__class__} {e}")
-            return False
-
-        return upload_status
-
-    @staticmethod
     async def upload_file(
         drive_config: CloudDriveConfig, save_path: str, local_file_path: str
     ) -> bool:
@@ -248,7 +174,5 @@ class CloudDrive:
             ret = await CloudDrive.rclone_upload_file(
                 drive_config, save_path, local_file_path
             )
-        elif drive_config.upload_adapter == "aligo":
-            ret = CloudDrive.aligo_upload_file(drive_config, save_path, local_file_path)
 
         return ret

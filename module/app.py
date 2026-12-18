@@ -704,13 +704,6 @@ class Application:
                 progress_callback,
                 progress_args,
             )
-        elif self.cloud_drive_config.upload_adapter == "aligo":
-            ret = await self.loop.run_in_executor(
-                self.executor,
-                CloudDrive.aligo_upload_file(
-                    self.cloud_drive_config, self.save_path, local_file_path
-                ),
-            )
 
         return ret
 
@@ -931,7 +924,6 @@ class Application:
 
     def pre_run(self):
         """before run application do"""
-        self.cloud_drive_config.pre_run()
         if not os.path.exists(self.session_file_path):
             os.makedirs(self.session_file_path)
         set_language(self.language)
