@@ -1,14 +1,25 @@
 """web ui for media download"""
 
+import hashlib
+import hmac
 import logging
 import os
+import secrets
 import threading
+import time
+from collections import defaultdict
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, render_template, request
 from flask_login import LoginManager, UserMixin, login_required, login_user
+from sqlalchemy import func, select
 
 import utils
 from module.app import Application
+from module.database import DatabaseError, get_database
+from module.models import DownloadHistory, MediaFingerprint, Task
+from module.repository import get_download_history
+from module.throttle import throttle
 from module.download_stat import (
     DownloadState,
     get_download_result,
@@ -24,12 +35,38 @@ log.setLevel(logging.ERROR)
 
 _flask_app = Flask(__name__)
 
-_flask_app.secret_key = "tdl"
+_flask_app.secret_key = os.environ.get("TDL_WEB_SECRET_KEY") or secrets.token_hex(32)
+_flask_app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("TDL_WEB_COOKIE_SECURE", "").lower()
+    in ("1", "true", "yes"),
+)
 _login_manager = LoginManager()
 _login_manager.login_view = "login"
 _login_manager.init_app(_flask_app)
 web_login_users: dict = {}
 deAesCrypt = AesBase64("1234123412ABCDEF", "ABCDEF1234123412")
+_app: Application = None
+_login_failures: dict = defaultdict(list)
+_LOGIN_MAX_FAILURES = 5
+_LOGIN_WINDOW_SECONDS = 300
+
+
+def _password_matches(expected: str, supplied: str) -> bool:
+    if expected.startswith("sha256:"):
+        digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(expected[7:], digest)
+    return hmac.compare_digest(expected, supplied)
+
+
+def _check_same_origin() -> bool:
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return True
+    source = request.headers.get("Origin") or request.headers.get("Referer")
+    if not source:
+        return True
+    return urlparse(source).netloc == request.host
 
 
 class User(UserMixin):
@@ -82,6 +119,8 @@ def init_web(app: Application):
         None.
     """
     global web_login_users
+    global _app
+    _app = app
     if app.web_login_secret:
         web_login_users = {"root": app.web_login_secret}
     else:
@@ -111,6 +150,13 @@ def login():
     """
     if request.method == "POST":
         username = "root"
+        client_ip = request.remote_addr or "unknown"
+        now = time.time()
+        _login_failures[client_ip] = [
+            ts for ts in _login_failures[client_ip] if now - ts < _LOGIN_WINDOW_SECONDS
+        ]
+        if len(_login_failures[client_ip]) >= _LOGIN_MAX_FAILURES:
+            return jsonify({"code": "0", "msg": "too many attempts"}), 429
         web_login_form = {}
         for key, value in request.form.items():
             if value:
@@ -121,11 +167,15 @@ def login():
             return jsonify({"code": "0"})
 
         password = web_login_form["password"]
-        if username in web_login_users and web_login_users[username] == password:
+        if username in web_login_users and _password_matches(
+            web_login_users[username], password
+        ):
+            _login_failures.pop(client_ip, None)
             user = User()
             login_user(user)
             return jsonify({"code": "1"})
 
+        _login_failures[client_ip].append(now)
         return jsonify({"code": "0"})
 
     return render_template("login.html")
@@ -220,3 +270,185 @@ def get_download_list():
 
     result += "]"
     return result
+
+
+@_flask_app.before_request
+def _enforce_same_origin():
+    if request.path.startswith("/api/") and not _check_same_origin():
+        return jsonify({"error": "cross-origin request rejected"}), 403
+    return None
+
+
+def _db_session():
+    try:
+        database = get_database()
+    except DatabaseError:
+        return None
+    return database.session()
+
+
+@_flask_app.route("/api/status")
+@login_required
+def api_status():
+    """Dashboard status."""
+    task_counts = {}
+    try:
+        database = get_database()
+        with database.session() as session:
+            rows = session.execute(
+                select(Task.status, func.count(Task.id)).group_by(Task.status)
+            ).all()
+            task_counts = {status: count for status, count in rows}
+    except Exception:  # pylint: disable=broad-except
+        task_counts = {}
+    return jsonify(
+        {
+            "download_state": get_download_state().name,
+            "download_speed": get_total_download_speed(),
+            "download_speed_text": format_byte(get_total_download_speed()) + "/s",
+            "throttle": throttle.snapshot(),
+            "task_counts": task_counts,
+            "max_download_task": _app.max_download_task if _app else None,
+        }
+    )
+
+
+@_flask_app.route("/api/tasks")
+@login_required
+def api_tasks():
+    """List persisted tasks."""
+    status = request.args.get("status")
+    chat_id = request.args.get("chat_id", type=int)
+    limit = min(request.args.get("limit", default=50, type=int), 500)
+    offset = request.args.get("offset", default=0, type=int)
+    items = []
+    try:
+        database = get_database()
+        with database.session() as session:
+            stmt = select(Task)
+            if status:
+                stmt = stmt.where(Task.status == status)
+            if chat_id is not None:
+                stmt = stmt.where(Task.chat_id == chat_id)
+            stmt = stmt.order_by(Task.created_at.desc()).limit(limit).offset(offset)
+            items = [
+                {
+                    "id": row.id,
+                    "task_key": row.task_key,
+                    "task_type": row.task_type,
+                    "chat_id": row.chat_id,
+                    "status": row.status,
+                    "total_count": row.total_count,
+                    "success_count": row.success_count,
+                    "failed_count": row.failed_count,
+                    "skipped_count": row.skipped_count,
+                    "error": row.error,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                    "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+                }
+                for row in session.scalars(stmt).all()
+            ]
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"items": [], "error": str(exc)}), 503
+    return jsonify({"items": items})
+
+
+@_flask_app.route("/api/history")
+@login_required
+def api_history():
+    """List download history."""
+    status = request.args.get("status")
+    chat_id = request.args.get("chat_id", type=int)
+    limit = min(request.args.get("limit", default=50, type=int), 500)
+    items = []
+    try:
+        database = get_database()
+        with database.session() as session:
+            rows = get_download_history(
+                session, chat_id=chat_id, status=status, limit=limit
+            )
+            items = [
+                {
+                    "id": row.id,
+                    "chat_id": row.chat_id,
+                    "message_id": row.message_id,
+                    "file_unique_id": row.file_unique_id,
+                    "file_name": row.file_name,
+                    "media_type": row.media_type,
+                    "file_size": row.file_size,
+                    "status": row.status,
+                    "error": row.error,
+                    "task_id": row.task_id,
+                    "local_path": row.local_path,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+                }
+                for row in rows
+            ]
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"items": [], "error": str(exc)}), 503
+    return jsonify({"items": items})
+
+
+@_flask_app.route("/api/fingerprints/<file_unique_id>", methods=["DELETE"])
+@login_required
+def api_delete_fingerprint(file_unique_id):
+    """Remove a dedup fingerprint to allow re-download."""
+    try:
+        database = get_database()
+        with database.session() as session:
+            row = session.scalars(
+                select(MediaFingerprint).where(
+                    MediaFingerprint.file_unique_id == file_unique_id
+                )
+            ).first()
+            if row is None:
+                return jsonify({"deleted": False}), 404
+            session.delete(row)
+        return jsonify({"deleted": True})
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"deleted": False, "error": str(exc)}), 503
+
+
+@_flask_app.route("/api/concurrency", methods=["GET", "POST"])
+@login_required
+def api_concurrency():
+    """Read or adjust download concurrency (1-6)."""
+    if request.method == "GET":
+        return jsonify({"value": _app.max_download_task if _app else None})
+    data = request.get_json(silent=True) or {}
+    try:
+        value = int(data.get("value"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "invalid value"}), 400
+    if not 1 <= value <= 6:
+        return jsonify({"error": "value must be between 1 and 6"}), 400
+    if _app is None:
+        return jsonify({"error": "app not initialized"}), 503
+    _app.max_download_task = value
+    if callable(_app.set_concurrency):
+        _app.set_concurrency(value)
+    return jsonify({"value": value})
+
+
+@_flask_app.route("/api/config")
+@login_required
+def api_config():
+    """Expose sanitized runtime config (no credentials)."""
+    if _app is None:
+        return jsonify({"error": "app not initialized"}), 503
+    return jsonify(
+        {
+            "language": _app.language.name,
+            "save_path": _app.save_path,
+            "media_types": list(_app.media_types),
+            "file_formats": _app.file_formats,
+            "max_download_task": _app.max_download_task,
+            "max_concurrent_transmissions": _app.max_concurrent_transmissions,
+            "enable_global_dedup": _app.enable_global_dedup,
+            "start_timeout": _app.start_timeout,
+            "web_host": _app.web_host,
+            "web_port": _app.web_port,
+        }
+    )

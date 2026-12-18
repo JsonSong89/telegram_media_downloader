@@ -1,0 +1,130 @@
+"""test web JSON API and security basics"""
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+import module.web as web_module
+from module.app import Application
+from module.database import MysqlConfig, init_database, reset_database
+from module.models import DownloadHistory, MediaFingerprint, Task
+from module.throttle import throttle
+
+
+class WebApiTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = TemporaryDirectory()
+        db_path = Path(self._tmpdir.name) / "web.db"
+        self.database = init_database(
+            MysqlConfig(url=f"sqlite:///{db_path}", auto_migrate=True)
+        )
+        self.app = Application("", "")
+        self.app.max_download_task = 5
+        self.app.media_types = ["video"]
+        self.app.file_formats = {"video": ["all"]}
+        self.app.enable_global_dedup = True
+        self.app.language = self.app.language
+        self.app.set_concurrency = mock.MagicMock()
+        web_module._app = self.app  # pylint: disable=protected-access
+        web_module._flask_app.config["LOGIN_DISABLED"] = True
+        web_module._flask_app.config["TESTING"] = True
+        web_module._login_failures.clear()  # pylint: disable=protected-access
+        self.client = web_module.get_flask_app().test_client()
+        throttle.reset()
+
+    def tearDown(self):
+        reset_database()
+        web_module._app = None  # pylint: disable=protected-access
+        self._tmpdir.cleanup()
+
+    def test_status(self):
+        resp = self.client.get("/api/status")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn("download_speed", data)
+        self.assertIn("throttle", data)
+        self.assertEqual(data["max_download_task"], 5)
+
+    def test_tasks_and_history_and_fingerprint(self):
+        with self.database.session() as session:
+            session.add(
+                Task(
+                    task_key="1220-1",
+                    task_type="download_message",
+                    chat_id=123,
+                    status="success",
+                )
+            )
+            session.add(
+                DownloadHistory(
+                    chat_id=123,
+                    message_id=1,
+                    file_unique_id="uid-1",
+                    file_name="a.mp4",
+                    media_type="video",
+                    status="success",
+                )
+            )
+            session.add(
+                MediaFingerprint(
+                    file_unique_id="uid-1",
+                    chat_id=123,
+                    message_id=1,
+                    file_name="a.mp4",
+                )
+            )
+        resp = self.client.get("/api/tasks?status=success")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(resp.get_json()["items"]), 1)
+        resp = self.client.get("/api/history?status=success&chat_id=123")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["items"][0]["file_name"], "a.mp4")
+        resp = self.client.delete("/api/fingerprints/uid-1")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["deleted"])
+        resp = self.client.delete("/api/fingerprints/uid-1")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_concurrency_update(self):
+        resp = self.client.post("/api/concurrency", json={"value": 3})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["value"], 3)
+        self.app.set_concurrency.assert_called_with(3)
+        resp = self.client.post("/api/concurrency", json={"value": 99})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.get("/api/concurrency")
+        self.assertEqual(resp.get_json()["value"], 3)
+
+    def test_config_sanitized(self):
+        self.app.api_hash = "secret-hash"
+        self.app.bot_token = "secret-token"
+        resp = self.client.get("/api/config")
+        data = resp.get_json()
+        self.assertNotIn("api_hash", data)
+        self.assertNotIn("bot_token", data)
+        self.assertEqual(data["enable_global_dedup"], True)
+
+    def test_cross_origin_write_rejected(self):
+        resp = self.client.post(
+            "/api/concurrency",
+            json={"value": 2},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(resp.status_code, 403)
+        resp = self.client.post(
+            "/api/concurrency",
+            json={"value": 2},
+            headers={"Origin": "http://localhost"},
+        )
+        self.assertEqual(resp.status_code, 200)
+
+    def test_login_rate_limit(self):
+        web_module._flask_app.config["LOGIN_DISABLED"] = False  # pylint: disable=protected-access
+        web_module.web_login_users = {"root": "sha256:" + "0" * 64}  # pylint: disable=protected-access
+        encrypted = web_module.deAesCrypt.encrypt("bad").decode()
+        for _ in range(5):
+            resp = self.client.post("/login", data={"password": encrypted})
+            self.assertEqual(resp.status_code, 200)
+        resp = self.client.post("/login", data={"password": encrypted})
+        self.assertEqual(resp.status_code, 429)
