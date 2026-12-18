@@ -23,7 +23,7 @@
     `requires-python >= 3.10`；tangyoha fork 的两个补丁上游均已覆盖（详见 `doc/功能优化.md` §6）
 - 其他运行时依赖偏老：`PyYAML 5.3.1`、`flask 2.2.2`、`Werkzeug 2.2.2`、`loguru 0.6.0`、
   `rich 12.5.1`、`ply 3.11`、`ruamel.yaml 0.17.21`、`PyTgCrypto 1.2.6`、`pycryptodome 3.18.0`
-- 本机：`python3` = 3.11.2；`uv` 在 `/root/.local/bin/uv`；**Python 3.15 尚未安装**
+- 本机：`python3` = 3.15.3（uv 管理，`/root/.local/bin/python3`）；系统 `/usr/bin/python3` 仍为 3.11.2；`uv` 0.14.0 在 `/root/.local/bin/uv`
 
 ## 目录结构
 
