@@ -13,7 +13,22 @@ from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
-from module.database import DatabaseError, init_database
+from module.database import DatabaseError, get_database, init_database
+from module.repository import (
+    add_fingerprint,
+    has_fingerprint,
+    record_download_history,
+)
+from module.notify import notify
+from module.throttle import throttle
+from module.task_store import (
+    claim_pending_message_jobs,
+    payload_to_task_node,
+    reset_interrupted_tasks,
+    task_node_to_payload,
+    update_task_status,
+    upsert_task,
+)
 from module.download_stat import update_download_status
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
@@ -97,6 +112,223 @@ def _move_to_download_path(temp_download_path: str, download_path: str):
     directory, _ = os.path.split(download_path)
     os.makedirs(directory, exist_ok=True)
     shutil.move(temp_download_path, download_path)
+
+
+def _message_job_key(node: TaskNode, message_id: int) -> str:
+    task_id = str(node.task_id or "")
+    if task_id:
+        return f"{task_id}:{message_id}"
+    return f"msg:{node.chat_id}:{message_id}"
+
+
+def _task_status_from_download(status: DownloadStatus) -> str:
+    if status is DownloadStatus.SuccessDownload:
+        return "success"
+    if status is DownloadStatus.SkipDownload:
+        return "skipped"
+    if status is DownloadStatus.FailedDownload:
+        return "failed"
+    return "running"
+
+
+def _persist_message_job(node: TaskNode, message: pyrogram.types.Message) -> None:
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    payload = task_node_to_payload(node)
+    payload["message_id"] = message.id
+    try:
+        with database.session() as session:
+            upsert_task(
+                session,
+                task_key=_message_job_key(node, message.id),
+                task_type="download_message",
+                chat_id=int(node.chat_id),
+                status="running",
+                payload=payload,
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"持久化下载任务失败: {exc}")
+
+
+def _mark_message_job_pending(node: TaskNode, message_id: int) -> None:
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(
+                session, _message_job_key(node, message_id), "pending"
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"重置下载任务为 pending 失败: {exc}")
+
+
+def _finish_message_job(
+    node: TaskNode, message_id: int, status: DownloadStatus
+) -> None:
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(
+                session,
+                _message_job_key(node, message_id),
+                _task_status_from_download(status),
+                progress_message_id=message_id,
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"更新下载任务状态失败: {exc}")
+
+
+def _recover_tasks_on_startup() -> None:
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            stats = reset_interrupted_tasks(session)
+        logger.info(
+            f"任务恢复完成：待重新排队 {stats['requeued']}，"
+            f"中断的任务 {stats['interrupted']}"
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"任务恢复失败: {exc}")
+
+
+def _claim_next_pending_job():
+    try:
+        database = get_database()
+    except DatabaseError:
+        return None
+    with database.session() as session:
+        rows = claim_pending_message_jobs(session, limit=1)
+        if not rows:
+            return None
+        return {
+            "task_key": rows[0].task_key,
+            "payload": dict(rows[0].payload or {}),
+        }
+
+
+def _mark_job_failed(task_key: str, error: str) -> None:
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(session, task_key, "failed", error=error)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"标记任务失败状态出错: {exc}")
+
+
+async def pending_queue_loop(client: pyrogram.client.Client):
+    """Claim persisted pending message jobs every 2s and feed the worker queue."""
+    while app.is_running:
+        try:
+            if throttle.is_cooling_down():
+                await asyncio.sleep(1)
+                continue
+            job = _claim_next_pending_job()
+            if job is not None:
+                payload = job["payload"]
+                message_id = payload.get("message_id")
+                node = payload_to_task_node(payload)
+                node.client = client
+                message = await client.get_messages(
+                    chat_id=node.chat_id, message_ids=message_id
+                )
+                if not message or getattr(message, "empty", False):
+                    _mark_job_failed(job["task_key"], "message not found")
+                    continue
+                node.total_task += 1
+                node.download_status[message_id] = DownloadStatus.Downloading
+                node.is_running = True
+                await queue.put((message, node))
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"待处理任务队列异常: {exc}")
+        await asyncio.sleep(2)
+
+
+def _extract_media_info(message: pyrogram.types.Message):
+    """Return (media_type, file_unique_id) for the first matching media type."""
+    for media_type in app.media_types or [
+        "audio",
+        "photo",
+        "video",
+        "document",
+        "voice",
+        "video_note",
+    ]:
+        media = getattr(message, media_type, None)
+        if media is not None:
+            return media_type, getattr(media, "file_unique_id", None)
+    return None, None
+
+
+def _fingerprint_exists(file_unique_id: str) -> bool:
+    if not file_unique_id:
+        return False
+    try:
+        database = get_database()
+    except DatabaseError:
+        return False
+    with database.session() as session:
+        return has_fingerprint(session, file_unique_id)
+
+
+def _record_download_result(
+    node: TaskNode,
+    message: pyrogram.types.Message,
+    download_status: DownloadStatus,
+    file_name: Optional[str],
+):
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    media_type, file_unique_id = _extract_media_info(message)
+    file_size = None
+    if file_name and os.path.exists(file_name):
+        file_size = os.path.getsize(file_name)
+    status_map = {
+        DownloadStatus.SuccessDownload: "success",
+        DownloadStatus.SkipDownload: "skipped",
+        DownloadStatus.FailedDownload: "failed",
+        DownloadStatus.Downloading: "downloading",
+    }
+    status_str = status_map.get(download_status, "unknown")
+    try:
+        with database.session() as session:
+            record_download_history(
+                session,
+                chat_id=int(node.chat_id),
+                message_id=int(message.id),
+                status=status_str,
+                file_name=os.path.basename(file_name) if file_name else None,
+                media_type=media_type,
+                file_size=file_size,
+                file_unique_id=file_unique_id,
+                local_path=file_name,
+                task_id=node.task_id or None,
+            )
+            if download_status is DownloadStatus.SuccessDownload and file_unique_id:
+                add_fingerprint(
+                    session,
+                    file_unique_id=file_unique_id,
+                    chat_id=int(node.chat_id),
+                    message_id=int(message.id),
+                    file_name=os.path.basename(file_name) if file_name else None,
+                    local_path=file_name,
+                )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"记录下载历史失败: {exc}")
 
 
 def _check_timeout(retry: int, _: int):
@@ -264,6 +496,7 @@ async def add_download_task(
     if message.empty:
         return False
     node.download_status[message.id] = DownloadStatus.Downloading
+    _persist_message_job(node, message)
     await queue.put((message, node))
     node.total_task += 1
     return True
@@ -312,6 +545,7 @@ async def download_task(
         app.set_download_id(node, message.id, download_status)
 
     node.download_status[message.id] = download_status
+    _record_download_result(node, message, download_status, file_name)
 
     file_size = os.path.getsize(file_name) if file_name else 0
 
@@ -406,6 +640,13 @@ async def download_media(
                 node.chat_id, message, _media, _type
             )
             media_size = getattr(_media, "file_size", 0)
+            file_unique_id = getattr(_media, "file_unique_id", None)
+            if app.enable_global_dedup and _fingerprint_exists(file_unique_id):
+                logger.info(
+                    f"id={message.id} file_unique_id={file_unique_id} "
+                    f"{_t('already download,download skipped')}."
+                )
+                return DownloadStatus.SkipDownload, None
 
             ui_file_name = file_name
             if app.hide_file_name:
@@ -471,7 +712,9 @@ async def download_media(
                     f"{_t('file reference expired for 3 retries, download skipped.')}"
                 )
         except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
-            await asyncio.sleep(wait_err.value)
+            throttle.set_cooldown(wait_err.value)
+            notify("flood_wait", f"Message[{message.id}] FloodWait {wait_err.value}s")
+            node.flood_wait = True
             logger.warning("Message[{}]: FlowWait {}", message.id, wait_err.value)
             _check_timeout(retry, message.id)
         except TypeError:
@@ -535,6 +778,17 @@ async def worker(client: pyrogram.client.Client):
                 await download_task(node.client, message, node)
             else:
                 await download_task(client, message, node)
+            if getattr(node, "flood_wait", False):
+                _mark_message_job_pending(node, message.id)
+                node.flood_wait = False
+            else:
+                _finish_message_job(
+                    node,
+                    message.id,
+                    node.download_status.get(
+                        message.id, DownloadStatus.FailedDownload
+                    ),
+                )
         except Exception as e:
             logger.exception(f"{e}")
 
@@ -650,8 +904,11 @@ async def stop_server(client: pyrogram.Client):
 def main():
     """Main function of the downloader."""
     tasks = []
+    pending_task = None
     try:
         init_database(app.mysql_config)
+        app.load_state_from_database()
+        _recover_tasks_on_startup()
     except DatabaseError as exc:
         logger.error(f"数据库不可用，启动中止：{exc}")
         raise SystemExit(1) from exc
@@ -675,9 +932,25 @@ def main():
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         app.loop.create_task(download_all_chat(client))
+        pending_task = app.loop.create_task(pending_queue_loop(client))
         for _ in range(app.max_download_task):
             task = app.loop.create_task(worker(client))
             tasks.append(task)
+
+        def _adjust_workers(value: int):
+            while len(tasks) < value:
+                tasks.append(app.loop.create_task(worker(client)))
+            while len(tasks) > value:
+                extra = tasks.pop()
+                extra.cancel()
+
+        def _set_concurrency(value: int):
+            try:
+                app.loop.call_soon_threadsafe(_adjust_workers, value)
+            except RuntimeError:
+                _adjust_workers(value)
+
+        app.set_concurrency = _set_concurrency
 
         if app.bot_token:
             app.loop.run_until_complete(
@@ -695,6 +968,8 @@ def main():
         app.loop.run_until_complete(stop_server(client))
         for task in tasks:
             task.cancel()
+        if pending_task:
+            pending_task.cancel()
         logger.info(_t("Stopped!"))
         # check_for_updates(app.proxy)
         logger.info(f"{_t('update config')}......")

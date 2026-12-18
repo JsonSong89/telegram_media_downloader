@@ -6,6 +6,8 @@ from enum import Enum
 from pyrogram import Client
 
 from module.app import TaskNode
+from module.notify import notify
+from module.throttle import throttle
 
 
 class DownloadState(Enum):
@@ -89,6 +91,11 @@ async def update_download_status(
             download_speed = int(each_second_total_download / (cur_time - last_time))
             end_time = cur_time
             each_second_total_download = 0
+            event = throttle.record_speed(download_speed, cur_time)
+            if event == "speed_limited":
+                notify("speed_limited", f"下载速度持续低于阈值: {download_speed} B/s")
+            elif event == "speed_recovered":
+                notify("speed_recovered", f"下载速度恢复: {download_speed} B/s")
 
         download_speed = max(download_speed, 0)
 

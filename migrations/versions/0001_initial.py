@@ -72,7 +72,7 @@ def upgrade() -> None:
         sa.Column("file_size", sa.BigInteger(), nullable=True),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("error", sa.Text(), nullable=True),
-        sa.Column("task_id", sa.BigInteger(), nullable=True),
+        sa.Column("task_id", sa.String(length=64), nullable=True),
         sa.Column("local_path", sa.String(length=1024), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("finished_at", sa.DateTime(), nullable=True),

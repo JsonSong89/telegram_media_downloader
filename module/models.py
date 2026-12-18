@@ -80,7 +80,7 @@ class DownloadHistory(Base):
         String(32), nullable=False, default="pending", index=True
     )
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    task_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True, index=True)
+    task_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     local_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow

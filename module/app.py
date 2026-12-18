@@ -4,6 +4,7 @@ import asyncio
 import os
 import time
 from asyncio import Lock
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,8 +15,9 @@ from loguru import logger
 from ruamel import yaml
 
 from module.cloud_drive import CloudDrive, CloudDriveConfig
-from module.database import MysqlConfig
+from module.database import DatabaseError, MysqlConfig, get_database
 from module.filter import Filter
+from module.repository import load_chat_progress, save_chat_progress
 from module.language import Language, set_language
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
@@ -134,7 +136,7 @@ class TaskNode:
         end_offset_id: int = 0,
         bot=None,
         task_type: TaskType = TaskType.Download,
-        task_id: int = 0,
+        task_id: Union[int, str] = "",
         topic_id: int = 0,
     ):
         self.chat_id = chat_id
@@ -176,6 +178,7 @@ class TaskNode:
         self.topic_id = topic_id
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
+        self.flood_wait: bool = False
 
     def skip_msg_id(self, msg_id: int):
         """Skip if message id out of range"""
@@ -419,6 +422,8 @@ class Application:
         )
         self.group_add_advertisement: dict = {}
         self.mysql_config: Optional[MysqlConfig] = None
+        self.enable_global_dedup: bool = False
+        self.set_concurrency: Optional[Callable] = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
         self.loop = asyncio.new_event_loop()
@@ -533,6 +538,10 @@ class Application:
         )
 
         self.mysql_config = MysqlConfig.from_config(_config)
+
+        self.enable_global_dedup = get_config(
+            _config, "enable_global_dedup", self.enable_global_dedup, bool
+        )
 
         self.allowed_user_ids = get_config(
             _config,
@@ -836,6 +845,8 @@ class Application:
             self.app_data["chat"] = [
                 {"chat_id": i} for i in range(0, len(self.config["chat"]))
             ]
+        if "chat" not in self.app_data:
+            self.app_data["chat"] = []
         idx = 0
         # pylint: disable = R1733
         for key, value in self.chat_download_config.items():
@@ -893,13 +904,54 @@ class Application:
         self.config["replace_advertisement_list"] = self.replace_advertisement_list
         self.config["group_add_advertisement"] = self.group_add_advertisement
 
-        if immediate:
-            with open(self.config_file, "w", encoding="utf-8") as yaml_file:
-                _yaml.dump(self.config, yaml_file)
+        database = None
+        try:
+            database = get_database()
+        except DatabaseError:
+            database = None
+
+        if database is not None:
+            with database.session() as session:
+                for key, value in self.chat_download_config.items():
+                    save_chat_progress(
+                        session,
+                        key,
+                        value.last_read_message_id,
+                        value.ids_to_retry,
+                    )
 
         if immediate:
+            config_to_dump = deepcopy(self.config)
+            for chat in config_to_dump.get("chat") or []:
+                if isinstance(chat, dict):
+                    chat.pop("last_read_message_id", None)
+                    chat.pop("ids_to_retry", None)
+            with open(self.config_file, "w", encoding="utf-8") as yaml_file:
+                _yaml.dump(config_to_dump, yaml_file)
+
+        # 数据库启用后动态状态只写 MySQL；未初始化数据库时保留旧 yaml 行为（测试/工具场景）
+        if immediate and database is None:
             with open(self.app_data_file, "w", encoding="utf-8") as yaml_file:
                 _yaml.dump(self.app_data, yaml_file)
+
+    def load_state_from_database(self) -> bool:
+        """Load dynamic progress/retry state from MySQL and override yaml bootstrap values."""
+        try:
+            database = get_database()
+        except DatabaseError:
+            return False
+        with database.session() as session:
+            progress = load_chat_progress(session)
+        for chat_id, state in progress.items():
+            chat_config = self.chat_download_config.get(chat_id)
+            if chat_config is None:
+                continue
+            chat_config.last_read_message_id = state["last_read_message_id"]
+            chat_config.ids_to_retry = list(state["ids_to_retry"])
+            chat_config.ids_to_retry_dict = {
+                item: True for item in chat_config.ids_to_retry
+            }
+        return True
 
     def set_language(self, language: Language):
         """Set Language"""

@@ -26,6 +26,7 @@ from media_downloader import (
 )
 from module.app import Application, DownloadStatus, TaskNode
 from module.cloud_drive import CloudDriveConfig
+from module.database import reset_database
 from module.pyrogram_extension import (
     get_extension,
     record_download_status,
@@ -57,7 +58,7 @@ MOCK_CONF = {
     "file_formats": {"audio": ["all"], "voice": ["all"], "video": ["all"]},
     "save_path": MOCK_DIR,
     "file_name_prefix": ["message_id", "caption", "file_name"],
-    "mysql": {"url": "sqlite:////tmp/tdl_test.db", "auto_migrate": False},
+    "mysql": {"url": "sqlite:////tmp/tdl_test.db", "auto_migrate": True},
 }
 
 event_str = "asyncio.AbstractEventLoop.run_forever"
@@ -88,6 +89,9 @@ def os_get_file_size(file: str) -> int:
 
 
 def rest_app(conf: dict):
+    reset_database()
+    if os.path.exists("/tmp/tdl_test.db"):
+        os.remove("/tmp/tdl_test.db")
     config_test = os.path.join(os.path.abspath("."), "config_test.yaml")
     data_test = os.path.join(os.path.abspath("."), "data_test.yaml")
     if os.path.exists(config_test):
