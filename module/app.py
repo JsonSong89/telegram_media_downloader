@@ -384,6 +384,7 @@ class Application:
         self.api_hash: str = ""
         self.bot_token: str = ""
         self._chat_id: str = ""
+        self.self_user_id: Optional[int] = None
         self.media_types: List[str] = []
         self.file_formats: dict = {}
         self.proxy: dict = {}
@@ -915,9 +916,12 @@ class Application:
         if database is not None:
             with database.session() as session:
                 for key, value in self.chat_download_config.items():
+                    storage_chat_id = self.resolve_storage_chat_id(key)
+                    if not storage_chat_id:
+                        continue
                     save_chat_progress(
                         session,
-                        key,
+                        storage_chat_id,
                         value.last_read_message_id,
                         value.ids_to_retry,
                     )
@@ -936,6 +940,19 @@ class Application:
             with open(self.app_data_file, "w", encoding="utf-8") as yaml_file:
                 _yaml.dump(self.app_data, yaml_file)
 
+    def resolve_storage_chat_id(self, chat_id: Union[int, str]) -> int:
+        """Resolve a config chat_id (e.g. ``me``) to a numeric id for DB storage."""
+        if isinstance(chat_id, int):
+            return chat_id
+        text = str(chat_id).strip()
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        if text.lower() == "me" and self.self_user_id:
+            return int(self.self_user_id)
+        return 0
+
     def load_state_from_database(self) -> bool:
         """Load dynamic progress/retry state from MySQL (overrides yaml bootstrap)."""
         try:
@@ -944,8 +961,13 @@ class Application:
             return False
         with database.session() as session:
             progress = load_chat_progress(session)
-        for chat_id, state in progress.items():
-            chat_config = self.chat_download_config.get(chat_id)
+        for stored_chat_id, state in progress.items():
+            chat_config = self.chat_download_config.get(stored_chat_id)
+            if chat_config is None:
+                for key, value in self.chat_download_config.items():
+                    if self.resolve_storage_chat_id(key) == stored_chat_id:
+                        chat_config = value
+                        break
             if chat_config is None:
                 continue
             chat_config.last_read_message_id = state["last_read_message_id"]

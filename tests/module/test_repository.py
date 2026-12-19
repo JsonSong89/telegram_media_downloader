@@ -153,3 +153,41 @@ class RepositoryTestCase(unittest.TestCase):
         # update_config with database initialized should not touch data.yaml
         app2.update_config(True)
         self.assertFalse(data_path.exists())
+
+    def test_saved_messages_me_aliases_to_numeric_id(self):
+        config_path = Path(self._tmpdir.name) / "me_config.yaml"
+        data_path = Path(self._tmpdir.name) / "me_data.yaml"
+        app = Application(str(config_path), str(data_path))
+        app.self_user_id = 839674808
+        self.assertEqual(app.resolve_storage_chat_id("me"), 839674808)
+        self.assertEqual(app.resolve_storage_chat_id("123"), 123)
+        self.assertEqual(app.resolve_storage_chat_id(-100123), -100123)
+        app.config = {
+            "api_id": 1,
+            "api_hash": "hash",
+            "media_types": ["video"],
+            "file_formats": {"video": ["all"]},
+            "chat": [{"chat_id": "me", "last_read_message_id": 0}],
+            "mysql": {
+                "url": f"sqlite:///{Path(self._tmpdir.name) / 'me.db'}",
+                "auto_migrate": True,
+            },
+        }
+        app.assign_config(app.config)
+        init_database(app.mysql_config)
+        app.chat_download_config["me"].last_read_message_id = 77
+        app.chat_download_config["me"].ids_to_retry = [9]
+        app.update_config(True)
+        from module.database import get_database  # pylint: disable=import-outside-toplevel
+
+        with get_database().session() as session:
+            progress = load_chat_progress(session)
+        self.assertEqual(
+            progress[839674808], {"last_read_message_id": 77, "ids_to_retry": [9]}
+        )
+        app2 = Application(str(config_path), str(data_path))
+        app2.load_config()
+        app2.self_user_id = 839674808
+        app2.load_state_from_database()
+        self.assertEqual(app2.chat_download_config["me"].last_read_message_id, 77)
+        self.assertEqual(app2.chat_download_config["me"].ids_to_retry, [9])

@@ -159,7 +159,7 @@ def _persist_message_job(node: TaskNode, message: pyrogram.types.Message) -> Non
                 session,
                 task_key=_message_job_key(node, message.id),
                 task_type="download_message",
-                chat_id=int(node.chat_id),
+                chat_id=app.resolve_storage_chat_id(node.chat_id),
                 status="running",
                 payload=payload,
             )
@@ -330,7 +330,7 @@ def _record_download_result(
         with database.session() as session:
             record_download_history(
                 session,
-                chat_id=int(node.chat_id),
+                chat_id=app.resolve_storage_chat_id(node.chat_id),
                 message_id=int(message.id),
                 status=status_str,
                 file_name=os.path.basename(file_name) if file_name else None,
@@ -344,7 +344,7 @@ def _record_download_result(
                 add_fingerprint(
                     session,
                     file_unique_id=file_unique_id,
-                    chat_id=int(node.chat_id),
+                    chat_id=app.resolve_storage_chat_id(node.chat_id),
                     message_id=int(message.id),
                     file_name=os.path.basename(file_name) if file_name else None,
                     local_path=file_name,
@@ -417,6 +417,17 @@ def _is_exist(file_path: str) -> bool:
 # pylint: disable = R0912
 
 
+def _resolve_dirname(chat_id: Union[int, str], message: pyrogram.types.Message) -> str:
+    """Resolve download directory name; Saved Messages keeps the ``me`` folder."""
+    if message.chat and message.chat.title:
+        return validate_title(f"{message.chat.title}")
+    if str(chat_id).lower() == "me" or (
+        app.self_user_id is not None and str(chat_id) == str(app.self_user_id)
+    ):
+        return "me"
+    return validate_title(f"{chat_id}")
+
+
 async def _get_media_meta(
     chat_id: Union[int, str],
     message: pyrogram.types.Message,
@@ -445,9 +456,7 @@ async def _get_media_meta(
 
     file_name = None
     temp_file_name = None
-    dirname = validate_title(f"{chat_id}")
-    if message.chat and message.chat.title:
-        dirname = validate_title(f"{message.chat.title}")
+    dirname = _resolve_dirname(chat_id, message)
 
     if message.date:
         datetime_dir_name = message.date.strftime(app.date_format)
@@ -528,9 +537,7 @@ async def save_msg_to_file(
     app, chat_id: Union[int, str], message: pyrogram.types.Message
 ):
     """Write message text into file"""
-    dirname = validate_title(
-        message.chat.title if message.chat and message.chat.title else str(chat_id)
-    )
+    dirname = _resolve_dirname(chat_id, message)
     datetime_dir_name = message.date.strftime(app.date_format) if message.date else "0"
 
     file_save_path = app.get_file_save_path("msg", dirname, datetime_dir_name)
@@ -949,7 +956,6 @@ def main():
     pending_task = None
     try:
         init_database(app.mysql_config)
-        app.load_state_from_database()
         _recover_tasks_on_startup()
     except DatabaseError as exc:
         logger.error(f"数据库不可用，启动中止：{exc}")
@@ -971,6 +977,11 @@ def main():
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
         app.loop.run_until_complete(start_server(client))
+        me = getattr(client, "me", None) or app.loop.run_until_complete(
+            client.get_me()
+        )
+        app.self_user_id = getattr(me, "id", None)
+        app.load_state_from_database()
         app.client = client
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 

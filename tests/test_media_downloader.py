@@ -16,6 +16,7 @@ from media_downloader import (
     _check_config,
     _get_media_meta,
     _is_exist,
+    _resolve_dirname,
     app,
     download_all_chat,
     download_media,
@@ -363,6 +364,17 @@ class MediaDownloaderTestCase(unittest.TestCase):
         rest_app(MOCK_CONF)
 
     # @mock.patch("media_downloader.app.save_path", new=MOCK_DIR)
+    def test_resolve_dirname_saved_messages(self):
+        app.self_user_id = 839674808
+        message = mock.MagicMock()
+        message.chat.title = None
+        self.assertEqual(_resolve_dirname("me", message), "me")
+        self.assertEqual(_resolve_dirname(839674808, message), "me")
+        self.assertEqual(_resolve_dirname(-100123, message), "-100123")
+        message.chat.title = "My Channel"
+        self.assertEqual(_resolve_dirname(839674808, message), "My Channel")
+        app.self_user_id = None
+
     def test_get_media_meta(self):
         rest_app(MOCK_CONF)
         app.save_path = MOCK_DIR

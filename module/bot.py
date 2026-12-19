@@ -122,7 +122,7 @@ class DownloadBot:
                     session,
                     task_key=str(node.task_id),
                     task_type=node.task_type.name.lower(),
-                    chat_id=int(node.chat_id) if isinstance(node.chat_id, int) else 0,
+                    chat_id=_bot.app.resolve_storage_chat_id(node.chat_id),
                     status="running",
                     payload=task_node_to_payload(node),
                 )
