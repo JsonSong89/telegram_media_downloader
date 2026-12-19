@@ -7,6 +7,7 @@ type TabKey =
   | "tasks"
   | "history"
   | "packages"
+  | "keywords"
   | "config";
 
 type Throttle = {
@@ -107,6 +108,7 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: "tasks", label: "任务" },
   { key: "history", label: "历史" },
   { key: "packages", label: "资源包" },
+  { key: "keywords", label: "关键词规则" },
   { key: "config", label: "配置" },
 ];
 
@@ -206,6 +208,7 @@ export default function App() {
   const [ruleRequired, setRuleRequired] = useState("");
   const [ruleInclude, setRuleInclude] = useState("");
   const [ruleExclude, setRuleExclude] = useState("");
+  const [ruleEnabled, setRuleEnabled] = useState(true);
 
   const refreshLive = useCallback(async () => {
     try {
@@ -282,10 +285,8 @@ export default function App() {
   useEffect(() => {
     if (tab === "tasks") refreshTasks();
     if (tab === "history") refreshHistory();
-    if (tab === "packages") {
-      refreshPackages();
-      refreshRules();
-    }
+    if (tab === "packages") refreshPackages();
+    if (tab === "keywords") refreshRules();
     if (tab === "config") refreshConfig();
   }, [tab, refreshTasks, refreshHistory, refreshPackages, refreshRules, refreshConfig]);
 
@@ -446,12 +447,14 @@ export default function App() {
         required_keywords: split(ruleRequired),
         include_keywords: split(ruleInclude),
         exclude_keywords: split(ruleExclude),
-        enabled: true,
+        enabled: ruleEnabled,
       });
       setRuleGroup("");
       setRuleRequired("");
       setRuleInclude("");
       setRuleExclude("");
+      setRuleEnabled(true);
+      setNotice("关键词规则已保存");
       await refreshRules();
     } catch (e) {
       setError(String(e));
@@ -1029,58 +1032,113 @@ export default function App() {
               </section>
             )}
 
+          </>
+        )}
+
+        {tab === "keywords" && (
+          <>
             <section className="panel">
-              <h2>关键词规则</h2>
-              <div className="form-grid" style={{ marginBottom: 12 }}>
+              <h2>关键词规则是什么？</h2>
+              <p className="muted" style={{ marginTop: 0 }}>
+                关键词规则用于按“分组”描述筛选条件，后续供关键词监控任务匹配资源包 / 消息标题：
+                保存规则后可复用于自动监控与下载（P2 规划）。
+              </p>
+              <div className="kv-grid">
+                <div className="kv-row">
+                  <span className="kv-key">必须关键词</span>
+                  <span>全部命中才算匹配（AND）</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">包含关键词</span>
+                  <span>至少命中一个即可（OR）</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-key">排除关键词</span>
+                  <span>标题中出现任意一个则排除</span>
+                </div>
+              </div>
+              <div className="banner" style={{ marginTop: 12, marginBottom: 0 }}>
+                当前状态：规则可保存 / 删除，后台自动监控任务尚未接入（P2），
+                暂时不会自动触发扫描或下载。
+              </div>
+            </section>
+
+            <section className="panel">
+              <h2>新增规则</h2>
+              <div className="form-grid">
                 <div className="field">
                   <label>分组名 *</label>
                   <input
                     className="input"
                     value={ruleGroup}
+                    placeholder="例如：电影 / 动画"
                     onChange={(e) => setRuleGroup(e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label>必须关键词（逗号分隔）</label>
+                  <label>必须关键词</label>
                   <input
                     className="input"
                     value={ruleRequired}
+                    placeholder="逗号分隔，全部命中"
                     onChange={(e) => setRuleRequired(e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label>包含关键词（逗号分隔）</label>
+                  <label>包含关键词</label>
                   <input
                     className="input"
                     value={ruleInclude}
+                    placeholder="逗号分隔，命中任一"
                     onChange={(e) => setRuleInclude(e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label>排除关键词（逗号分隔）</label>
+                  <label>排除关键词</label>
                   <input
                     className="input"
                     value={ruleExclude}
+                    placeholder="逗号分隔，命中则排除"
                     onChange={(e) => setRuleExclude(e.target.value)}
                   />
                 </div>
                 <div className="field">
+                  <label>状态</label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={ruleEnabled}
+                      onChange={(e) => setRuleEnabled(e.target.checked)}
+                    />
+                    启用
+                  </label>
+                </div>
+                <div className="field">
+                  <label>&nbsp;</label>
                   <button className="btn primary" onClick={addRule}>
-                    添加规则
+                    保存规则
                   </button>
                 </div>
               </div>
+              <p className="muted" style={{ marginBottom: 0 }}>
+                示例：必须词「4K」+ 包含词「电影, 动画」+ 排除词「预告」
+                → 标题必须含 4K，且含“电影”或“动画”，并且不含“预告”。
+              </p>
+            </section>
+
+            <section className="panel">
+              <h2>已有规则</h2>
               <div className="table-wrap">
                 <table>
                   <thead>
                     <tr>
                       <th>ID</th>
                       <th>分组名</th>
-                      <th>必须</th>
-                      <th>包含</th>
-                      <th>排除</th>
-                      <th>启用</th>
-                      <th />
+                      <th>必须关键词</th>
+                      <th>包含关键词</th>
+                      <th>排除关键词</th>
+                      <th>状态</th>
+                      <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1091,7 +1149,11 @@ export default function App() {
                         <td>{r.required_keywords.join(", ") || "-"}</td>
                         <td>{r.include_keywords.join(", ") || "-"}</td>
                         <td>{r.exclude_keywords.join(", ") || "-"}</td>
-                        <td>{r.enabled ? "是" : "否"}</td>
+                        <td>
+                          <span className={`badge ${r.enabled ? "success" : "skipped"}`}>
+                            {r.enabled ? "启用" : "停用"}
+                          </span>
+                        </td>
                         <td>
                           <button
                             className="btn small danger"
@@ -1104,7 +1166,9 @@ export default function App() {
                     ))}
                   </tbody>
                 </table>
-                {rules.length === 0 && <div className="empty">暂无关键词规则</div>}
+                {rules.length === 0 && (
+                  <div className="empty">暂无关键词规则，可在上方新增</div>
+                )}
               </div>
             </section>
           </>
