@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from module.models import (
@@ -286,15 +286,52 @@ def list_packages(
     return list(session.scalars(stmt).all())
 
 
-def get_package_items(session: Session, package_id: int, limit: int = 500):
-    """List items of a package."""
+def _package_items_filters(
+    package_id: int,
+    keyword: Optional[str] = None,
+    downloaded: Optional[bool] = None,
+):
+    """Build shared WHERE clauses for package item queries."""
+    conditions = [PackageItem.package_id == package_id]
+    if keyword:
+        conditions.append(PackageItem.file_name.like(f"%{keyword}%"))
+    if downloaded is not None:
+        conditions.append(PackageItem.downloaded == (1 if downloaded else 0))
+    return conditions
+
+
+def get_package_items(
+    session: Session,
+    package_id: int,
+    limit: Optional[int] = None,
+    offset: int = 0,
+    keyword: Optional[str] = None,
+    downloaded: Optional[bool] = None,
+):
+    """List items of a package with optional pagination/filters."""
     stmt = (
         select(PackageItem)
-        .where(PackageItem.package_id == package_id)
+        .where(*_package_items_filters(package_id, keyword, downloaded))
         .order_by(PackageItem.message_id.asc())
-        .limit(limit)
     )
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None and limit > 0:
+        stmt = stmt.limit(limit)
     return list(session.scalars(stmt).all())
+
+
+def count_package_items(
+    session: Session,
+    package_id: int,
+    keyword: Optional[str] = None,
+    downloaded: Optional[bool] = None,
+) -> int:
+    """Count package items matching filters."""
+    stmt = select(func.count()).select_from(PackageItem).where(
+        *_package_items_filters(package_id, keyword, downloaded)
+    )
+    return int(session.scalar(stmt) or 0)
 
 
 def get_package_item(

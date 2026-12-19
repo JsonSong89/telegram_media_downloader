@@ -189,10 +189,18 @@ export default function App() {
 
   const [scanChatId, setScanChatId] = useState("");
   const [scanLimit, setScanLimit] = useState("0");
+  const [scanMinId, setScanMinId] = useState("");
+  const [scanMaxId, setScanMaxId] = useState("");
+  const [scanStartDate, setScanStartDate] = useState("");
+  const [scanEndDate, setScanEndDate] = useState("");
   const [scanTitle, setScanTitle] = useState("");
   const [scanType, setScanType] = useState("channel");
   const [scanIncremental, setScanIncremental] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [itemPage, setItemPage] = useState(0);
+  const [itemTotal, setItemTotal] = useState(0);
+  const [itemKeyword, setItemKeyword] = useState("");
+  const [itemKeywordInput, setItemKeywordInput] = useState("");
 
   const [ruleGroup, setRuleGroup] = useState("");
   const [ruleRequired, setRuleRequired] = useState("");
@@ -303,13 +311,27 @@ export default function App() {
     }
   };
 
-  const loadPackageItems = async (pkg: PackageItem) => {
+  const ITEM_PAGE_SIZE = 100;
+
+  const loadPackageItems = async (
+    pkg: PackageItem,
+    page = 0,
+    keyword = itemKeyword,
+  ) => {
     setSelectedPackage(pkg);
     try {
-      const res = await apiGet<{ items: PackageRow[] }>(
-        `/api/packages/${pkg.id}/items`,
+      const params = new URLSearchParams({
+        limit: String(ITEM_PAGE_SIZE),
+        offset: String(page * ITEM_PAGE_SIZE),
+      });
+      if (keyword.trim()) params.set("keyword", keyword.trim());
+      const res = await apiGet<{ items: PackageRow[]; total: number }>(
+        `/api/packages/${pkg.id}/items?${params}`,
       );
       setPackageItems(res.items);
+      setItemTotal(res.total ?? res.items.length);
+      setItemPage(page);
+      setItemKeyword(keyword.trim());
     } catch (e) {
       setError(String(e));
     }
@@ -386,6 +408,10 @@ export default function App() {
         {
           chat_id: Number(scanChatId),
           limit: Number(scanLimit) || 0,
+          min_id: Number(scanMinId) || 0,
+          max_id: Number(scanMaxId) || 0,
+          start_date: scanStartDate || undefined,
+          end_date: scanEndDate || undefined,
           title: scanTitle || undefined,
           package_type: scanType,
           incremental: scanIncremental,
@@ -760,6 +786,42 @@ export default function App() {
                   />
                 </div>
                 <div className="field">
+                  <label>起始消息 ID（可选）</label>
+                  <input
+                    className="input"
+                    value={scanMinId}
+                    onChange={(e) => setScanMinId(e.target.value)}
+                    placeholder="例如 9000"
+                  />
+                </div>
+                <div className="field">
+                  <label>结束消息 ID（可选）</label>
+                  <input
+                    className="input"
+                    value={scanMaxId}
+                    onChange={(e) => setScanMaxId(e.target.value)}
+                    placeholder="例如 10040"
+                  />
+                </div>
+                <div className="field">
+                  <label>开始日期（可选）</label>
+                  <input
+                    className="input"
+                    type="date"
+                    value={scanStartDate}
+                    onChange={(e) => setScanStartDate(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>结束日期（可选）</label>
+                  <input
+                    className="input"
+                    type="date"
+                    value={scanEndDate}
+                    onChange={(e) => setScanEndDate(e.target.value)}
+                  />
+                </div>
+                <div className="field">
                   <label>包类型</label>
                   <select
                     className="select"
@@ -833,7 +895,10 @@ export default function App() {
                         <td>
                           <button
                             className="btn small"
-                            onClick={() => loadPackageItems(p)}
+                            onClick={() => {
+                              setItemKeywordInput("");
+                              loadPackageItems(p, 0, "");
+                            }}
                           >
                             查看条目
                           </button>
@@ -863,6 +928,52 @@ export default function App() {
                     onClick={() => downloadPackageAll(selectedPackage)}
                   >
                     全部加入下载
+                  </button>
+                </div>
+                <div className="toolbar">
+                  <input
+                    className="input"
+                    placeholder="按文件名搜索"
+                    value={itemKeywordInput}
+                    onChange={(e) => setItemKeywordInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        loadPackageItems(selectedPackage, 0, itemKeywordInput);
+                      }
+                    }}
+                  />
+                  <button
+                    className="btn"
+                    onClick={() =>
+                      loadPackageItems(selectedPackage, 0, itemKeywordInput)
+                    }
+                  >
+                    搜索
+                  </button>
+                  <span className="topbar-spacer" />
+                  <span className="muted">
+                    共 {itemTotal} 条
+                    {itemKeyword ? `（关键词：${itemKeyword}）` : ""} · 第{" "}
+                    {itemPage + 1}/
+                    {Math.max(1, Math.ceil(itemTotal / ITEM_PAGE_SIZE))} 页
+                  </span>
+                  <button
+                    className="btn small"
+                    disabled={itemPage <= 0}
+                    onClick={() =>
+                      loadPackageItems(selectedPackage, itemPage - 1, itemKeyword)
+                    }
+                  >
+                    上一页
+                  </button>
+                  <button
+                    className="btn small"
+                    disabled={(itemPage + 1) * ITEM_PAGE_SIZE >= itemTotal}
+                    onClick={() =>
+                      loadPackageItems(selectedPackage, itemPage + 1, itemKeyword)
+                    }
+                  >
+                    下一页
                   </button>
                 </div>
                 <div className="table-wrap">

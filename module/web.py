@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -33,6 +34,7 @@ from module.app import Application
 from module.database import DatabaseError, get_database
 from module.models import MediaFingerprint, Package, Task
 from module.repository import (
+    count_package_items,
     delete_keyword_rule,
     get_download_history,
     get_package_item,
@@ -677,46 +679,48 @@ def _run_on_app_loop(coro, timeout: float = 10.0):
     return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
 
 
-def _backfill_package_item_dates(package_id: int) -> None:
-    """Best-effort fill missing message dates from Telegram history."""
+def _backfill_package_item_dates(package_id: int, message_ids) -> None:
+    """Best-effort fill missing message dates for given items from Telegram."""
     if _app is None or getattr(_app, "client", None) is None:
         return
     loop = getattr(_app, "loop", None)
     if not isinstance(loop, asyncio.AbstractEventLoop) or not loop.is_running():
         return
+    ids = list(message_ids)
+    if not ids:
+        return
     try:
         database = get_database()
         with database.session() as session:
-            rows = [
-                row
-                for row in get_package_items(session, package_id)
-                if row.message_date is None
-            ]
-        if not rows:
+            rows = get_package_items(session, package_id)
+            chat_id = next(
+                (row.chat_id for row in rows if row.message_id in ids), None
+            )
+        if chat_id is None:
             return
-        chat_id = rows[0].chat_id
-        message_ids = [row.message_id for row in rows]
 
         async def _fetch_dates():
             client = _app.client
-            messages = await client.get_messages(
-                chat_id=chat_id, message_ids=message_ids
-            )
-            if not isinstance(messages, list):
-                messages = [messages]
-            dates = {
-                message.id: getattr(message, "date", None)
-                for message in messages
-                if message is not None and getattr(message, "date", None)
-            }
-            if not dates:
-                return
-            with database.session() as session:
-                for item in get_package_items(session, package_id):
-                    if item.message_date is None and item.message_id in dates:
-                        item.message_date = dates[item.message_id]
+            for index in range(0, len(ids), 200):
+                batch = ids[index : index + 200]
+                messages = await client.get_messages(
+                    chat_id=chat_id, message_ids=batch
+                )
+                if not isinstance(messages, list):
+                    messages = [messages]
+                dates = {
+                    message.id: getattr(message, "date", None)
+                    for message in messages
+                    if message is not None and getattr(message, "date", None)
+                }
+                if not dates:
+                    continue
+                with database.session() as session:
+                    for item in get_package_items(session, package_id):
+                        if item.message_date is None and item.message_id in dates:
+                            item.message_date = dates[item.message_id]
 
-        asyncio.run_coroutine_threadsafe(_fetch_dates(), loop).result(timeout=8)
+        asyncio.run_coroutine_threadsafe(_fetch_dates(), loop).result(timeout=10)
     except Exception:  # pylint: disable=broad-except
         return
 
@@ -724,24 +728,45 @@ def _backfill_package_item_dates(package_id: int) -> None:
 @_flask_app.route("/api/packages/<int:package_id>/items")
 @login_required
 def api_package_items(package_id):
-    """List items of a package."""
-    try:
+    """List items of a package with pagination and filters."""
+    limit = min(max(request.args.get("limit", default=100, type=int), 1), 500)
+    offset = max(request.args.get("offset", default=0, type=int), 0)
+    keyword = request.args.get("keyword") or None
+    downloaded_raw = request.args.get("downloaded")
+    downloaded = None
+    if downloaded_raw is not None and downloaded_raw != "":
+        downloaded = downloaded_raw.lower() in ("1", "true", "yes")
+
+    def _load():
         database = get_database()
         with database.session() as session:
-            rows = get_package_items(session, package_id)
-            items = [_serialize_package_item(row) for row in rows]
+            rows = get_package_items(
+                session,
+                package_id,
+                limit=limit,
+                offset=offset,
+                keyword=keyword,
+                downloaded=downloaded,
+            )
+            total = count_package_items(
+                session, package_id, keyword=keyword, downloaded=downloaded
+            )
+            return [_serialize_package_item(row) for row in rows], total
+
+    try:
+        items, total = _load()
     except Exception as exc:  # pylint: disable=broad-except
-        return jsonify({"items": [], "error": str(exc)}), 503
-    if any(item["message_date"] is None for item in items):
-        _backfill_package_item_dates(package_id)
+        return jsonify({"items": [], "total": 0, "error": str(exc)}), 503
+    missing_ids = [item["message_id"] for item in items if item["message_date"] is None]
+    if missing_ids:
+        _backfill_package_item_dates(package_id, missing_ids)
         try:
-            database = get_database()
-            with database.session() as session:
-                rows = get_package_items(session, package_id)
-                items = [_serialize_package_item(row) for row in rows]
+            items, total = _load()
         except Exception:  # pylint: disable=broad-except
             pass
-    return jsonify({"items": items})
+    return jsonify(
+        {"items": items, "total": total, "limit": limit, "offset": offset}
+    )
 
 
 @_flask_app.route("/api/packages/<int:package_id>/items/<int:item_id>")
@@ -916,6 +941,57 @@ def api_delete_keyword_rule(rule_id):
     return jsonify({"deleted": True})
 
 
+def _parse_scan_date(value, end_of_day: bool = False) -> Optional[datetime]:
+    """Parse YYYY-MM-DD (or datetime string) into naive local datetime."""
+    if not value:
+        return None
+    parsed: Optional[datetime] = None
+    day_only = False
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                day_only = fmt == "%Y-%m-%d"
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        raise ValueError("invalid date format, expected YYYY-MM-DD")
+    if end_of_day and day_only:
+        parsed = parsed + timedelta(days=1) - timedelta(microseconds=1)
+    return parsed
+
+
+def _parse_scan_params(data: dict) -> dict:
+    """Parse and validate scan range parameters; raises ValueError."""
+    try:
+        limit = int(data.get("limit", 0) or 0)
+        offset_id = int(data.get("offset_id", 0) or 0)
+        anchor_message_id = int(data.get("anchor_message_id", 0) or 0)
+        min_id = int(data.get("min_id", 0) or 0)
+        max_id = int(data.get("max_id", 0) or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid numeric argument") from exc
+    start_date = _parse_scan_date(data.get("start_date"))
+    end_date = _parse_scan_date(data.get("end_date"), end_of_day=True)
+    if min_id and max_id and min_id > max_id:
+        raise ValueError("min_id must be <= max_id")
+    if start_date and end_date and start_date > end_date:
+        raise ValueError("start_date must be <= end_date")
+    return {
+        "limit": limit,
+        "offset_id": offset_id,
+        "anchor_message_id": anchor_message_id,
+        "min_id": min_id,
+        "max_id": max_id,
+        "start_date": start_date,
+        "end_date": end_date,
+    }
+
+
 def _start_scan_task(app: Application, **kwargs):
     """Schedule a package scan coroutine on the app event loop."""
     future = asyncio.run_coroutine_threadsafe(
@@ -947,21 +1023,17 @@ def api_scan_package():
     if existing is not None and not existing.done():
         return jsonify({"started": False, "error": "scan already running"}), 409
     try:
-        limit = int(data.get("limit", 0))
-        offset_id = int(data.get("offset_id", 0))
-        anchor_message_id = int(data.get("anchor_message_id", 0))
-    except (TypeError, ValueError):
-        return jsonify({"error": "invalid numeric argument"}), 400
+        params = _parse_scan_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     try:
         _start_scan_task(
             _app,
             chat_id=chat_id,
             title=data.get("title"),
-            limit=limit,
-            offset_id=offset_id,
             package_type=data.get("package_type", "channel"),
-            anchor_message_id=anchor_message_id,
             incremental=bool(data.get("incremental", True)),
+            **params,
         )
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"started": False, "error": str(exc)}), 503

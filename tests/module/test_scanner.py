@@ -85,6 +85,32 @@ class ScannerTestCase(unittest.TestCase):
             self.assertEqual(state.last_scanned_message_id, 3)
             self.assertEqual(state.status, "idle")
 
+    def test_scan_filters_id_and_date(self):
+        client = SimpleNamespace(
+            get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A"))
+        )
+        with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
+            result = asyncio.run(
+                scan_chat_package(
+                    client, 456, incremental=False, min_id=3, max_id=3
+                )
+            )
+        self.assertEqual(result["scanned"], 1)
+        self.assertEqual(result["indexed"], 1)
+        self.assertEqual(result["last_scanned_message_id"], 3)
+        with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
+            result = asyncio.run(
+                scan_chat_package(
+                    client,
+                    457,
+                    incremental=False,
+                    start_date=datetime(2026, 2, 1),
+                    end_date=datetime(2026, 2, 28, 23, 59, 59),
+                )
+            )
+        self.assertEqual(result["scanned"], 1)
+        self.assertEqual(result["indexed"], 1)
+
     def test_keyword_rules(self):
         with self.database.session() as session:
             save_keyword_rule(
@@ -124,9 +150,18 @@ class ScannerTestCase(unittest.TestCase):
             self.assertEqual(len(items), 1)
             package_id = items[0]["id"]
             resp = flask_client.get(f"/api/packages/{package_id}/items")
-            items = resp.get_json()["items"]
+            payload = resp.get_json()
+            items = payload["items"]
             self.assertEqual(len(items), 2)
+            self.assertEqual(payload["total"], 2)
             self.assertEqual(items[0]["message_date"], "2026-01-02T03:04:05")
+            resp = flask_client.get(
+                f"/api/packages/{package_id}/items?limit=1&offset=1"
+            )
+            page = resp.get_json()
+            self.assertEqual(page["total"], 2)
+            self.assertEqual(len(page["items"]), 1)
+            self.assertEqual(page["items"][0]["message_id"], 3)
             item_id = items[0]["id"]
             def _run_detail(coro, timeout=10):
                 coro.close()
@@ -174,11 +209,37 @@ class ScannerTestCase(unittest.TestCase):
             self.assertTrue(resp.get_json()["deleted"])
             with mock.patch("module.web._start_scan_task") as start_mock:
                 resp = flask_client.post(
-                    "/api/packages/scan", json={"chat_id": 123, "limit": 10}
+                    "/api/packages/scan",
+                    json={
+                        "chat_id": 123,
+                        "limit": 10,
+                        "min_id": 100,
+                        "max_id": 200,
+                        "start_date": "2026-01-01",
+                        "end_date": "2026-01-31",
+                    },
                 )
                 self.assertEqual(resp.status_code, 200)
                 self.assertTrue(resp.get_json()["started"])
-                self.assertEqual(start_mock.call_args.kwargs["chat_id"], 123)
+                kwargs = start_mock.call_args.kwargs
+                self.assertEqual(kwargs["chat_id"], 123)
+                self.assertEqual(kwargs["min_id"], 100)
+                self.assertEqual(kwargs["max_id"], 200)
+                self.assertEqual(kwargs["start_date"], datetime(2026, 1, 1))
+                self.assertEqual(
+                    kwargs["end_date"],
+                    datetime(2026, 1, 31, 23, 59, 59, 999999),
+                )
+            resp = flask_client.post(
+                "/api/packages/scan",
+                json={"chat_id": 123, "start_date": "bad-date"},
+            )
+            self.assertEqual(resp.status_code, 400)
+            resp = flask_client.post(
+                "/api/packages/scan",
+                json={"chat_id": 123, "min_id": 10, "max_id": 5},
+            )
+            self.assertEqual(resp.status_code, 400)
             resp = flask_client.post("/api/packages/scan", json={})
             self.assertEqual(resp.status_code, 400)
         finally:

@@ -545,20 +545,21 @@ async def enqueue_download_messages(chat_id: int, message_ids):
     client = app.client
     if client is None:
         raise RuntimeError("telegram client not ready")
-    messages = await client.get_messages(
-        chat_id=chat_id, message_ids=list(message_ids)
-    )
-    if not isinstance(messages, list):
-        messages = [messages]
+    ids = list(message_ids)
     node = TaskNode(chat_id=chat_id)
     node.client = client
     node.is_running = True
     queued = 0
-    for message in messages:
-        if message is None or getattr(message, "empty", False):
-            continue
-        if await add_download_task(message, node):
-            queued += 1
+    for index in range(0, len(ids), 200):
+        batch = ids[index : index + 200]
+        messages = await client.get_messages(chat_id=chat_id, message_ids=batch)
+        if not isinstance(messages, list):
+            messages = [messages]
+        for message in messages:
+            if message is None or getattr(message, "empty", False):
+                continue
+            if await add_download_task(message, node):
+                queued += 1
     return queued
 
 
