@@ -82,6 +82,9 @@
 - `POST /api/download-state`：暂停/继续下载（`{"state":"pause"|"continue"}`）
 - `GET /api/packages`、`GET /api/packages/<id>/items`、`GET /api/scan-state`、
   `GET/POST /api/keyword-rules`、`DELETE /api/keyword-rules/<id>`：资源包与关键词规则
+- `GET /api/packages/<id>/items/<item_id>`：条目详情（DB 全字段 + 实时 Telegram 消息全量 JSON）
+- `POST /api/packages/<id>/items/<item_id>/download`、`POST /api/packages/<id>/download`：
+  单条 / 全部待下载条目加入下载队列（经 `app.enqueue_download_messages` 回调）
 - `POST /api/packages/scan`：Web 触发频道资源包扫描（后台调度，重复扫描 409）
 - `GET /app`（及 `/`）：托管构建后的 React SPA（`web/` 源码，`npm install && npm run build` 已验证通过，产物提交到 `module/static/spa`）；
   `/` 在 SPA 已构建时直接渲染 SPA，未构建时回退旧 layui 模板
@@ -98,7 +101,8 @@
 - 下载：按状态筛选（全部/下载中/失败/已跳过/成功），显示进度、速度、状态
 - 任务：`/api/tasks` 分页查询，支持状态/频道过滤
 - 历史：`/api/history` 查询，支持状态/频道过滤与移除去重指纹
-- 资源包：触发频道扫描、资源包列表/条目查看、关键词规则增删
+- 资源包：触发频道扫描、资源包列表/条目查看（含消息日期、查看全量 JSON 详情、单条/全部加入下载）、
+  关键词规则增删
 - 配置：`/api/config` 脱敏配置展示
 
 ## 6. 待定
@@ -125,6 +129,8 @@
 - 2026-12-18：配置页数据源明确为 `config.yaml`（yaml 只放配置，动态状态在 MySQL）。
 - 2026-12-18：落地 Web 后端 JSON API（status/tasks/history/fingerprints/concurrency/config）
   与安全加固（secret_key/哈希口令/限流/SameSite/同源/脱敏）；React SPA 前端待搭建。
+- 2026-12-18：资源包条目新增 `message_date`（迁移 0003，旧条目首次查看时从 Telegram 回填）、
+  条目详情 JSON 与加入下载能力。
 - 2026-12-18：下载列表增加状态字段（`module/download_stat.py` 记录 downloading/success/failed/skipped，
   旧模板与 SPA 均展示）；新增 `/api/downloads`、`/api/download-state` 与 API 401 JSON；
   SPA 扩展为概览/下载/任务/历史/资源包/配置六个页面，`/` 默认渲染 SPA。

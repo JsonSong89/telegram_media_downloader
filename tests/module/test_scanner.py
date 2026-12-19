@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from module.scanner import extract_message_media, scan_chat_package
 async def _fake_history(client, chat_id, **kwargs):
     yield SimpleNamespace(
         id=1,
+        date=datetime(2026, 1, 2, 3, 4, 5),
         video=SimpleNamespace(
             file_name="a.mp4", file_size=100, file_unique_id="u1"
         ),
@@ -29,10 +31,19 @@ async def _fake_history(client, chat_id, **kwargs):
     yield SimpleNamespace(id=2, text="no media")
     yield SimpleNamespace(
         id=3,
+        date=datetime(2026, 2, 3, 4, 5, 6),
         photo=SimpleNamespace(
             file_name=None, file_size=50, file_unique_id="u2"
         ),
     )
+
+
+class _FakeMessage:
+    empty = False
+    date = datetime(2026, 1, 2, 3, 4, 5)
+
+    def __str__(self):
+        return '{"id": 1, "date": "2026-01-02 03:04:05"}'
 
 
 class ScannerTestCase(unittest.TestCase):
@@ -113,7 +124,45 @@ class ScannerTestCase(unittest.TestCase):
             self.assertEqual(len(items), 1)
             package_id = items[0]["id"]
             resp = flask_client.get(f"/api/packages/{package_id}/items")
-            self.assertEqual(len(resp.get_json()["items"]), 2)
+            items = resp.get_json()["items"]
+            self.assertEqual(len(items), 2)
+            self.assertEqual(items[0]["message_date"], "2026-01-02T03:04:05")
+            item_id = items[0]["id"]
+            def _run_detail(coro, timeout=10):
+                coro.close()
+                return _FakeMessage()
+
+            with mock.patch("module.web._run_on_app_loop", side_effect=_run_detail):
+                resp = flask_client.get(
+                    f"/api/packages/{package_id}/items/{item_id}"
+                )
+            self.assertEqual(resp.status_code, 200)
+            detail = resp.get_json()
+            self.assertEqual(detail["telegram_message"]["id"], 1)
+            def _run_one(coro, timeout=10):
+                coro.close()
+                return 1
+
+            with mock.patch("module.web._run_on_app_loop", side_effect=_run_one):
+                resp = flask_client.post(
+                    f"/api/packages/{package_id}/items/{item_id}/download"
+                )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json()["queued"], 1)
+            def _run_two(coro, timeout=10):
+                coro.close()
+                return 2
+
+            with mock.patch("module.web._run_on_app_loop", side_effect=_run_two):
+                resp = flask_client.post(
+                    f"/api/packages/{package_id}/download", json={}
+                )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json()["queued"], 2)
+            resp = flask_client.get(
+                f"/api/packages/{package_id}/items/999999"
+            )
+            self.assertEqual(resp.status_code, 404)
             resp = flask_client.get("/api/scan-state?chat_id=123")
             self.assertEqual(resp.get_json()["state"]["last_scanned_message_id"], 3)
             resp = flask_client.post(

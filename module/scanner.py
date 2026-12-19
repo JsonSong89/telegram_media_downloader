@@ -99,6 +99,7 @@ async def scan_chat_package(
             if not media_info:
                 continue
             media_type, file_name, file_size, file_unique_id = media_info
+            message_date = getattr(message, "date", None)
             with database.session() as session:
                 upsert_package_item(
                     session,
@@ -109,6 +110,7 @@ async def scan_chat_package(
                     file_name=file_name,
                     media_type=media_type,
                     file_size=file_size,
+                    message_date=message_date,
                 )
             indexed += 1
 

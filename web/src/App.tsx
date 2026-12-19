@@ -80,12 +80,16 @@ type PackageItem = {
 
 type PackageRow = {
   id: number;
+  package_id: number;
+  chat_id: number;
   message_id: number;
   file_unique_id: string | null;
   file_name: string | null;
   media_type: string | null;
   file_size: number | null;
   downloaded: boolean;
+  message_date: string | null;
+  created_at: string | null;
 };
 
 type KeywordRule = {
@@ -168,6 +172,9 @@ export default function App() {
   const [packages, setPackages] = useState<PackageItem[]>([]);
   const [packageItems, setPackageItems] = useState<PackageRow[]>([]);
   const [selectedPackage, setSelectedPackage] = useState<PackageItem | null>(null);
+  const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
+  const [detailTitle, setDetailTitle] = useState("");
+  const [detailLoading, setDetailLoading] = useState(false);
   const [rules, setRules] = useState<KeywordRule[]>([]);
   const [config, setConfig] = useState<Record<string, unknown> | null>(null);
   const [concurrency, setConcurrency] = useState<number>(3);
@@ -303,6 +310,63 @@ export default function App() {
         `/api/packages/${pkg.id}/items`,
       );
       setPackageItems(res.items);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const openItemDetail = async (pkg: PackageItem, item: PackageRow) => {
+    setDetailTitle(`消息 #${item.message_id} 详情`);
+    setDetail(null);
+    setDetailLoading(true);
+    try {
+      const res = await apiGet<Record<string, unknown>>(
+        `/api/packages/${pkg.id}/items/${item.id}`,
+      );
+      setDetail(res);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const downloadPackageItem = async (pkg: PackageItem, item: PackageRow) => {
+    setNotice("");
+    setError("");
+    try {
+      const res = await apiPost<{ queued: number; error?: string }>(
+        `/api/packages/${pkg.id}/items/${item.id}/download`,
+        {},
+      );
+      if (res.error) {
+        setError(res.error);
+      } else {
+        setNotice(`消息 #${item.message_id} 已加入下载队列（${res.queued} 条）`);
+        await refreshLive();
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const downloadPackageAll = async (pkg: PackageItem) => {
+    setNotice("");
+    setError("");
+    try {
+      const res = await apiPost<{
+        queued: number;
+        total: number;
+        error?: string;
+      }>(`/api/packages/${pkg.id}/download`, { only_pending: true });
+      if (res.error) {
+        setError(res.error);
+      } else if (res.total === 0) {
+        setNotice("该资源包没有待下载条目");
+      } else {
+        setNotice(`已加入下载队列 ${res.queued}/${res.total} 条`);
+        await refreshLive();
+      }
     } catch (e) {
       setError(String(e));
     }
@@ -786,10 +850,21 @@ export default function App() {
 
             {selectedPackage && (
               <section className="panel">
-                <h2>
-                  资源包 #{selectedPackage.id} 条目
-                  <span className="muted">（{selectedPackage.title ?? "-"}）</span>
-                </h2>
+                <div className="toolbar">
+                  <h2 style={{ margin: 0 }}>
+                    资源包 #{selectedPackage.id} 条目
+                    <span className="muted">
+                      （{selectedPackage.title ?? "-"}）
+                    </span>
+                  </h2>
+                  <span className="topbar-spacer" />
+                  <button
+                    className="btn primary"
+                    onClick={() => downloadPackageAll(selectedPackage)}
+                  >
+                    全部加入下载
+                  </button>
+                </div>
                 <div className="table-wrap">
                   <table>
                     <thead>
@@ -798,7 +873,9 @@ export default function App() {
                         <th>文件名</th>
                         <th>类型</th>
                         <th>大小</th>
+                        <th>日期</th>
                         <th>已下载</th>
+                        <th>操作</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -808,7 +885,28 @@ export default function App() {
                           <td className="filename">{item.file_name ?? "-"}</td>
                           <td>{item.media_type ?? "-"}</td>
                           <td>{formatBytes(item.file_size)}</td>
+                          <td>
+                            {formatTime(item.message_date ?? item.created_at)}
+                          </td>
                           <td>{item.downloaded ? "是" : "否"}</td>
+                          <td>
+                            <div className="toolbar" style={{ marginBottom: 0 }}>
+                              <button
+                                className="btn small"
+                                onClick={() => openItemDetail(selectedPackage, item)}
+                              >
+                                查看详情
+                              </button>
+                              <button
+                                className="btn small primary"
+                                onClick={() =>
+                                  downloadPackageItem(selectedPackage, item)
+                                }
+                              >
+                                加入下载
+                              </button>
+                            </div>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -923,6 +1021,26 @@ export default function App() {
           </section>
         )}
       </main>
+
+      {(detail || detailLoading) && (
+        <div className="modal-mask" onClick={() => setDetail(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <strong>{detailTitle}</strong>
+              <button className="btn small" onClick={() => setDetail(null)}>
+                关闭
+              </button>
+            </div>
+            <div className="modal-body">
+              {detailLoading ? (
+                <div className="empty">加载中...</div>
+              ) : (
+                <pre className="json-view">{JSON.stringify(detail, null, 2)}</pre>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

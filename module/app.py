@@ -426,6 +426,7 @@ class Application:
         self.mysql_config: Optional[MysqlConfig] = None
         self.enable_global_dedup: bool = False
         self.set_concurrency: Optional[Callable] = None
+        self.enqueue_download_messages: Optional[Callable] = None
         self.client = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 

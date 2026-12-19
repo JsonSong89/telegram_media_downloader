@@ -17,6 +17,7 @@ from module.database import DatabaseError, get_database, init_database
 from module.repository import (
     add_fingerprint,
     has_fingerprint,
+    mark_package_items_downloaded,
     record_download_history,
 )
 from module.notify import notify
@@ -340,15 +341,21 @@ def _record_download_result(
                 local_path=file_name,
                 task_id=str(node.task_id) if node.task_id else None,
             )
-            if download_status is DownloadStatus.SuccessDownload and file_unique_id:
-                add_fingerprint(
+            if download_status is DownloadStatus.SuccessDownload:
+                mark_package_items_downloaded(
                     session,
-                    file_unique_id=file_unique_id,
-                    chat_id=app.resolve_storage_chat_id(node.chat_id),
-                    message_id=int(message.id),
-                    file_name=os.path.basename(file_name) if file_name else None,
-                    local_path=file_name,
+                    app.resolve_storage_chat_id(node.chat_id),
+                    int(message.id),
                 )
+                if file_unique_id:
+                    add_fingerprint(
+                        session,
+                        file_unique_id=file_unique_id,
+                        chat_id=app.resolve_storage_chat_id(node.chat_id),
+                        message_id=int(message.id),
+                        file_name=os.path.basename(file_name) if file_name else None,
+                        local_path=file_name,
+                    )
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(f"记录下载历史失败: {exc}")
 
@@ -531,6 +538,28 @@ async def add_download_task(
     await queue.put((message, node))
     node.total_task += 1
     return True
+
+
+async def enqueue_download_messages(chat_id: int, message_ids):
+    """Fetch messages and add them to the download queue (used by Web API)."""
+    client = app.client
+    if client is None:
+        raise RuntimeError("telegram client not ready")
+    messages = await client.get_messages(
+        chat_id=chat_id, message_ids=list(message_ids)
+    )
+    if not isinstance(messages, list):
+        messages = [messages]
+    node = TaskNode(chat_id=chat_id)
+    node.client = client
+    node.is_running = True
+    queued = 0
+    for message in messages:
+        if message is None or getattr(message, "empty", False):
+            continue
+        if await add_download_task(message, node):
+            queued += 1
+    return queued
 
 
 async def save_msg_to_file(
@@ -983,6 +1012,7 @@ def main():
         app.self_user_id = getattr(me, "id", None)
         app.load_state_from_database()
         app.client = client
+        app.enqueue_download_messages = enqueue_download_messages
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         app.loop.create_task(download_all_chat(client))

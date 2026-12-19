@@ -31,10 +31,11 @@ from sqlalchemy import func, select
 import utils
 from module.app import Application
 from module.database import DatabaseError, get_database
-from module.models import MediaFingerprint, Task
+from module.models import MediaFingerprint, Package, Task
 from module.repository import (
     delete_keyword_rule,
     get_download_history,
+    get_package_item,
     get_package_items,
     get_scan_state,
     list_keyword_rules,
@@ -642,6 +643,84 @@ def api_packages():
     return jsonify({"items": items})
 
 
+def _iso(value):
+    """Serialize datetime to ISO string."""
+    return value.isoformat() if value else None
+
+
+def _serialize_package_item(row) -> dict:
+    """Serialize a PackageItem row for API responses."""
+    return {
+        "id": row.id,
+        "package_id": row.package_id,
+        "chat_id": row.chat_id,
+        "message_id": row.message_id,
+        "file_unique_id": row.file_unique_id,
+        "file_name": row.file_name,
+        "media_type": row.media_type,
+        "file_size": row.file_size,
+        "downloaded": bool(row.downloaded),
+        "message_date": _iso(row.message_date),
+        "created_at": _iso(row.created_at),
+    }
+
+
+def _run_on_app_loop(coro, timeout: float = 10.0):
+    """Run a coroutine on the application event loop from a Flask thread."""
+    if _app is None:
+        raise RuntimeError("app not initialized")
+    if getattr(_app, "client", None) is None:
+        raise RuntimeError("telegram client not ready")
+    loop = getattr(_app, "loop", None)
+    if not isinstance(loop, asyncio.AbstractEventLoop) or not loop.is_running():
+        raise RuntimeError("app event loop not running")
+    return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
+
+
+def _backfill_package_item_dates(package_id: int) -> None:
+    """Best-effort fill missing message dates from Telegram history."""
+    if _app is None or getattr(_app, "client", None) is None:
+        return
+    loop = getattr(_app, "loop", None)
+    if not isinstance(loop, asyncio.AbstractEventLoop) or not loop.is_running():
+        return
+    try:
+        database = get_database()
+        with database.session() as session:
+            rows = [
+                row
+                for row in get_package_items(session, package_id)
+                if row.message_date is None
+            ]
+        if not rows:
+            return
+        chat_id = rows[0].chat_id
+        message_ids = [row.message_id for row in rows]
+
+        async def _fetch_dates():
+            client = _app.client
+            messages = await client.get_messages(
+                chat_id=chat_id, message_ids=message_ids
+            )
+            if not isinstance(messages, list):
+                messages = [messages]
+            dates = {
+                message.id: getattr(message, "date", None)
+                for message in messages
+                if message is not None and getattr(message, "date", None)
+            }
+            if not dates:
+                return
+            with database.session() as session:
+                for item in get_package_items(session, package_id):
+                    if item.message_date is None and item.message_id in dates:
+                        item.message_date = dates[item.message_id]
+
+        asyncio.run_coroutine_threadsafe(_fetch_dates(), loop).result(timeout=8)
+    except Exception:  # pylint: disable=broad-except
+        return
+
+
 @_flask_app.route("/api/packages/<int:package_id>/items")
 @login_required
 def api_package_items(package_id):
@@ -650,21 +729,119 @@ def api_package_items(package_id):
         database = get_database()
         with database.session() as session:
             rows = get_package_items(session, package_id)
-            items = [
-                {
-                    "id": row.id,
-                    "message_id": row.message_id,
-                    "file_unique_id": row.file_unique_id,
-                    "file_name": row.file_name,
-                    "media_type": row.media_type,
-                    "file_size": row.file_size,
-                    "downloaded": bool(row.downloaded),
-                }
-                for row in rows
-            ]
+            items = [_serialize_package_item(row) for row in rows]
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"items": [], "error": str(exc)}), 503
+    if any(item["message_date"] is None for item in items):
+        _backfill_package_item_dates(package_id)
+        try:
+            database = get_database()
+            with database.session() as session:
+                rows = get_package_items(session, package_id)
+                items = [_serialize_package_item(row) for row in rows]
+        except Exception:  # pylint: disable=broad-except
+            pass
     return jsonify({"items": items})
+
+
+@_flask_app.route("/api/packages/<int:package_id>/items/<int:item_id>")
+@login_required
+def api_package_item_detail(package_id, item_id):
+    """Return full stored info plus live Telegram message JSON for one item."""
+    try:
+        database = get_database()
+        with database.session() as session:
+            row = get_package_item(session, package_id, item_id)
+            if row is None:
+                return jsonify({"error": "item not found"}), 404
+            data = _serialize_package_item(row)
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"error": str(exc)}), 503
+
+    async def _fetch_message():
+        return await _app.client.get_messages(
+            chat_id=data["chat_id"], message_ids=data["message_id"]
+        )
+
+    try:
+        message = _run_on_app_loop(_fetch_message(), timeout=10)
+        if message is not None and not getattr(message, "empty", False):
+            try:
+                data["telegram_message"] = json.loads(str(message))
+            except Exception:  # pylint: disable=broad-except
+                data["telegram_message"] = str(message)
+            message_date = getattr(message, "date", None)
+            if message_date and not data["message_date"]:
+                data["message_date"] = _iso(message_date)
+    except Exception as exc:  # pylint: disable=broad-except
+        data["telegram_error"] = str(exc)
+    return jsonify(data)
+
+
+async def _enqueue_package_items(chat_id: int, message_ids):
+    """Enqueue package items via the downloader callback registered at startup."""
+    callback = getattr(_app, "enqueue_download_messages", None)
+    if callback is None:
+        raise RuntimeError("download queue not ready")
+    return await callback(chat_id, message_ids)
+
+
+@_flask_app.route(
+    "/api/packages/<int:package_id>/items/<int:item_id>/download",
+    methods=["POST"],
+)
+@login_required
+def api_package_item_download(package_id, item_id):
+    """Add one package item to the download queue."""
+    try:
+        database = get_database()
+        with database.session() as session:
+            row = get_package_item(session, package_id, item_id)
+            if row is None:
+                return jsonify({"queued": 0, "error": "item not found"}), 404
+            chat_id, message_id = row.chat_id, row.message_id
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"queued": 0, "error": str(exc)}), 503
+    try:
+        queued = _run_on_app_loop(
+            _enqueue_package_items(chat_id, [message_id]), timeout=15
+        )
+    except RuntimeError as exc:
+        return jsonify({"queued": 0, "error": str(exc)}), 503
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"queued": 0, "error": str(exc)}), 502
+    return jsonify({"queued": queued, "chat_id": chat_id, "message_id": message_id})
+
+
+@_flask_app.route("/api/packages/<int:package_id>/download", methods=["POST"])
+@login_required
+def api_package_download(package_id):
+    """Add all pending items of a package to the download queue."""
+    data = request.get_json(silent=True) or {}
+    only_pending = bool(data.get("only_pending", True))
+    try:
+        database = get_database()
+        with database.session() as session:
+            package = session.get(Package, package_id)
+            if package is None:
+                return jsonify({"queued": 0, "error": "package not found"}), 404
+            rows = get_package_items(session, package_id)
+            items = [row for row in rows if not (only_pending and row.downloaded)]
+            if not items:
+                return jsonify({"queued": 0, "total": 0})
+            chat_id = items[0].chat_id
+            message_ids = [row.message_id for row in items]
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"queued": 0, "error": str(exc)}), 503
+    try:
+        queued = _run_on_app_loop(
+            _enqueue_package_items(chat_id, message_ids), timeout=30
+        )
+    except RuntimeError as exc:
+        return jsonify({"queued": 0, "error": str(exc)}), 503
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"queued": 0, "error": str(exc)}), 502
+    return jsonify({"queued": queued, "total": len(message_ids)})
 
 
 @_flask_app.route("/api/scan-state")

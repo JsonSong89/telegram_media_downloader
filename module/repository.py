@@ -214,6 +214,7 @@ def upsert_package_item(
     file_name: Optional[str] = None,
     media_type: Optional[str] = None,
     file_size: int = 0,
+    message_date: Optional[datetime] = None,
 ) -> "PackageItem":
     """Insert a package item idempotently."""
     session.flush()
@@ -232,6 +233,7 @@ def upsert_package_item(
             file_name=file_name,
             media_type=media_type,
             file_size=file_size or 0,
+            message_date=message_date,
         )
         session.add(row)
     else:
@@ -243,6 +245,8 @@ def upsert_package_item(
             row.file_size = file_size
         if file_unique_id:
             row.file_unique_id = file_unique_id
+        if message_date:
+            row.message_date = message_date
     return row
 
 
@@ -291,6 +295,31 @@ def get_package_items(session: Session, package_id: int, limit: int = 500):
         .limit(limit)
     )
     return list(session.scalars(stmt).all())
+
+
+def get_package_item(
+    session: Session, package_id: int, item_id: int
+) -> Optional[PackageItem]:
+    """Return one package item by id within a package."""
+    row = session.get(PackageItem, item_id)
+    if row is None or row.package_id != package_id:
+        return None
+    return row
+
+
+def mark_package_items_downloaded(
+    session: Session, chat_id: int, message_id: int
+) -> int:
+    """Mark package items matching a downloaded message as downloaded."""
+    rows = session.scalars(
+        select(PackageItem).where(
+            PackageItem.chat_id == chat_id,
+            PackageItem.message_id == message_id,
+        )
+    ).all()
+    for row in rows:
+        row.downloaded = True
+    return len(rows)
 
 
 def update_scan_state(

@@ -186,6 +186,9 @@ class PackageItem(Base):
     downloaded: Mapped[bool] = mapped_column(
         Integer, nullable=False, default=0
     )
+    message_date: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow
     )
