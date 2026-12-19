@@ -36,13 +36,17 @@ from module.models import MediaFingerprint, Package, Task
 from module.repository import (
     count_package_items,
     delete_keyword_rule,
+    delete_package,
     get_download_history,
     get_package_item,
     get_package_items,
     get_scan_state,
     list_keyword_rules,
     list_packages,
+    prune_package_items,
+    refresh_package_totals,
     save_keyword_rule,
+    update_package,
 )
 from module.scanner import scan_chat_package
 from module.throttle import throttle
@@ -83,6 +87,7 @@ web_login_users: dict = {}
 deAesCrypt = AesBase64("1234123412ABCDEF", "ABCDEF1234123412")
 _app: Optional[Application] = None
 _scan_futures: dict = {}
+_date_backfill_in_progress: set = set()
 _login_failures: dict = defaultdict(list)
 _LOGIN_MAX_FAILURES = 5
 _LOGIN_WINDOW_SECONDS = 300
@@ -679,8 +684,10 @@ def _run_on_app_loop(coro, timeout: float = 10.0):
     return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
 
 
-def _backfill_package_item_dates(package_id: int, message_ids) -> None:
-    """Best-effort fill missing message dates for given items from Telegram."""
+def _schedule_package_date_backfill(package_id: int, message_ids) -> None:
+    """Schedule non-blocking background date backfill for package items."""
+    if package_id in _date_backfill_in_progress:
+        return
     if _app is None or getattr(_app, "client", None) is None:
         return
     loop = getattr(_app, "loop", None)
@@ -720,16 +727,47 @@ def _backfill_package_item_dates(package_id: int, message_ids) -> None:
                         if item.message_date is None and item.message_id in dates:
                             item.message_date = dates[item.message_id]
 
-        asyncio.run_coroutine_threadsafe(_fetch_dates(), loop).result(timeout=10)
+        future = asyncio.run_coroutine_threadsafe(_fetch_dates(), loop)
+        _date_backfill_in_progress.add(package_id)
+
+        def _done(_):
+            _date_backfill_in_progress.discard(package_id)
+
+        future.add_done_callback(_done)
     except Exception:  # pylint: disable=broad-except
         return
+
+
+def _serialize_package(row) -> dict:
+    """Serialize a Package row for API responses."""
+    return {
+        "id": row.id,
+        "chat_id": row.chat_id,
+        "anchor_message_id": row.anchor_message_id,
+        "package_type": row.package_type,
+        "title": row.title,
+        "total_items": row.total_items,
+        "total_size": row.total_size,
+        "status": row.status,
+        "updated_at": _iso(row.updated_at),
+    }
 
 
 @_flask_app.route("/api/packages/<int:package_id>/items")
 @login_required
 def api_package_items(package_id):
-    """List items of a package with pagination and filters."""
+    """List items of a package with keyset pagination, sorting and filters."""
     limit = min(max(request.args.get("limit", default=100, type=int), 1), 500)
+    order = request.args.get("order", "asc").lower()
+    if order not in ("asc", "desc"):
+        order = "asc"
+    cursor_raw = request.args.get("cursor")
+    cursor = None
+    if cursor_raw not in (None, ""):
+        try:
+            cursor = int(cursor_raw)
+        except ValueError:
+            return jsonify({"error": "invalid cursor"}), 400
     offset = max(request.args.get("offset", default=0, type=int), 0)
     keyword = request.args.get("keyword") or None
     downloaded_raw = request.args.get("downloaded")
@@ -737,36 +775,140 @@ def api_package_items(package_id):
     if downloaded_raw is not None and downloaded_raw != "":
         downloaded = downloaded_raw.lower() in ("1", "true", "yes")
 
-    def _load():
+    try:
         database = get_database()
         with database.session() as session:
             rows = get_package_items(
                 session,
                 package_id,
-                limit=limit,
+                limit=limit + 1,
                 offset=offset,
                 keyword=keyword,
                 downloaded=downloaded,
+                order=order,
+                cursor=cursor,
             )
             total = count_package_items(
                 session, package_id, keyword=keyword, downloaded=downloaded
             )
-            return [_serialize_package_item(row) for row in rows], total
-
-    try:
-        items, total = _load()
+            items = [_serialize_package_item(row) for row in rows]
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"items": [], "total": 0, "error": str(exc)}), 503
-    missing_ids = [item["message_id"] for item in items if item["message_date"] is None]
+
+    has_more = len(items) > limit
+    items = items[:limit]
+    next_cursor = items[-1]["message_id"] if has_more and items else None
+    missing_ids = [
+        item["message_id"] for item in items if item["message_date"] is None
+    ]
     if missing_ids:
-        _backfill_package_item_dates(package_id, missing_ids)
-        try:
-            items, total = _load()
-        except Exception:  # pylint: disable=broad-except
-            pass
+        _schedule_package_date_backfill(package_id, missing_ids)
     return jsonify(
-        {"items": items, "total": total, "limit": limit, "offset": offset}
+        {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "order": order,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
     )
+
+
+@_flask_app.route("/api/packages/<int:package_id>", methods=["PATCH", "DELETE"])
+@login_required
+def api_package_detail(package_id):
+    """Edit or delete a resource package."""
+    try:
+        database = get_database()
+        if request.method == "DELETE":
+            with database.session() as session:
+                deleted_items = delete_package(session, package_id)
+            if deleted_items is None:
+                return jsonify({"deleted": False, "error": "package not found"}), 404
+            return jsonify({"deleted": True, "items_deleted": deleted_items})
+        data = request.get_json(silent=True) or {}
+        with database.session() as session:
+            row = update_package(
+                session,
+                package_id,
+                title=data.get("title"),
+                package_type=data.get("package_type"),
+            )
+            if row is None:
+                return jsonify({"error": "package not found"}), 404
+            return jsonify(_serialize_package(row))
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"error": str(exc)}), 503
+
+
+@_flask_app.route("/api/packages/<int:package_id>/prune", methods=["POST"])
+@login_required
+def api_package_prune(package_id):
+    """Delete old package items by message id, date or keep-last count."""
+    data = request.get_json(silent=True) or {}
+    try:
+        min_id = (
+            int(data.get("min_id"))
+            if data.get("min_id") not in (None, "")
+            else None
+        )
+        keep_last = (
+            int(data.get("keep_last"))
+            if data.get("keep_last") not in (None, "")
+            else None
+        )
+        before_date = _parse_scan_date(data.get("before_date"))
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    if min_id is None and keep_last is None and before_date is None:
+        return jsonify({"error": "provide min_id, keep_last or before_date"}), 400
+    if keep_last is not None and keep_last <= 0:
+        return jsonify({"error": "keep_last must be positive"}), 400
+    try:
+        database = get_database()
+        with database.session() as session:
+            package = session.get(Package, package_id)
+            if package is None:
+                return jsonify({"error": "package not found"}), 404
+            deleted = prune_package_items(
+                session,
+                package_id,
+                min_id=min_id,
+                before_date=before_date,
+                keep_last=keep_last,
+            )
+            session.flush()
+            package = session.get(Package, package_id)
+            return jsonify(
+                {
+                    "deleted_items": deleted,
+                    "total_items": package.total_items if package else 0,
+                    "total_size": package.total_size if package else 0,
+                }
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"error": str(exc)}), 503
+
+
+@_flask_app.route(
+    "/api/packages/<int:package_id>/items/<int:item_id>", methods=["DELETE"]
+)
+@login_required
+def api_package_item_delete(package_id, item_id):
+    """Delete one item from a package."""
+    try:
+        database = get_database()
+        with database.session() as session:
+            row = get_package_item(session, package_id, item_id)
+            if row is None:
+                return jsonify({"deleted": False, "error": "item not found"}), 404
+            session.delete(row)
+            session.flush()
+            refresh_package_totals(session, package_id)
+        return jsonify({"deleted": True})
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"deleted": False, "error": str(exc)}), 503
 
 
 @_flask_app.route("/api/packages/<int:package_id>/items/<int:item_id>")

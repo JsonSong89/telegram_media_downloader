@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { apiDelete, apiGet, apiPost } from "./api";
+import { apiDelete, apiGet, apiPatch, apiPost } from "./api";
 
 type TabKey =
   | "overview"
@@ -199,10 +199,19 @@ export default function App() {
   const [scanType, setScanType] = useState("channel");
   const [scanIncremental, setScanIncremental] = useState(true);
   const [scanning, setScanning] = useState(false);
-  const [itemPage, setItemPage] = useState(0);
+  const [itemCursors, setItemCursors] = useState<(number | null)[]>([null]);
   const [itemTotal, setItemTotal] = useState(0);
+  const [itemHasMore, setItemHasMore] = useState(false);
+  const [itemNextCursor, setItemNextCursor] = useState<number | null>(null);
+  const [itemOrder, setItemOrder] = useState<"asc" | "desc">("asc");
   const [itemKeyword, setItemKeyword] = useState("");
   const [itemKeywordInput, setItemKeywordInput] = useState("");
+  const [editPackage, setEditPackage] = useState<PackageItem | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editType, setEditType] = useState("channel");
+  const [pruneTarget, setPruneTarget] = useState<PackageItem | null>(null);
+  const [pruneKeepLast, setPruneKeepLast] = useState("");
+  const [pruneMinId, setPruneMinId] = useState("");
 
   const [ruleGroup, setRuleGroup] = useState("");
   const [ruleRequired, setRuleRequired] = useState("");
@@ -314,25 +323,179 @@ export default function App() {
 
   const ITEM_PAGE_SIZE = 100;
 
-  const loadPackageItems = async (
+  const fetchPackageItems = async (
     pkg: PackageItem,
-    page = 0,
-    keyword = itemKeyword,
+    cursor: number | null,
+    order: "asc" | "desc",
+    keyword: string,
   ) => {
-    setSelectedPackage(pkg);
     try {
       const params = new URLSearchParams({
         limit: String(ITEM_PAGE_SIZE),
-        offset: String(page * ITEM_PAGE_SIZE),
+        order,
       });
+      if (cursor !== null) params.set("cursor", String(cursor));
       if (keyword.trim()) params.set("keyword", keyword.trim());
-      const res = await apiGet<{ items: PackageRow[]; total: number }>(
-        `/api/packages/${pkg.id}/items?${params}`,
-      );
+      const res = await apiGet<{
+        items: PackageRow[];
+        total: number;
+        has_more: boolean;
+        next_cursor: number | null;
+      }>(`/api/packages/${pkg.id}/items?${params}`);
       setPackageItems(res.items);
       setItemTotal(res.total ?? res.items.length);
-      setItemPage(page);
+      setItemHasMore(Boolean(res.has_more));
+      setItemNextCursor(res.next_cursor ?? null);
       setItemKeyword(keyword.trim());
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const loadPackageItems = async (pkg: PackageItem, keyword = "") => {
+    setSelectedPackage(pkg);
+    setItemCursors([null]);
+    await fetchPackageItems(pkg, null, itemOrder, keyword);
+  };
+
+  const goNextItemPage = async () => {
+    if (!selectedPackage || !itemHasMore || itemNextCursor === null) return;
+    const cursor = itemNextCursor;
+    await fetchPackageItems(selectedPackage, cursor, itemOrder, itemKeyword);
+    setItemCursors((prev) => [...prev, cursor]);
+  };
+
+  const goPrevItemPage = async () => {
+    if (!selectedPackage || itemCursors.length <= 1) return;
+    const nextCursors = itemCursors.slice(0, -1);
+    await fetchPackageItems(
+      selectedPackage,
+      nextCursors[nextCursors.length - 1],
+      itemOrder,
+      itemKeyword,
+    );
+    setItemCursors(nextCursors);
+  };
+
+  const toggleItemOrder = async () => {
+    const nextOrder = itemOrder === "asc" ? "desc" : "asc";
+    setItemOrder(nextOrder);
+    if (selectedPackage) {
+      setItemCursors([null]);
+      await fetchPackageItems(selectedPackage, null, nextOrder, itemKeyword);
+    }
+  };
+
+  const openEditPackage = (pkg: PackageItem) => {
+    setEditPackage(pkg);
+    setEditTitle(pkg.title ?? "");
+    setEditType(pkg.package_type);
+  };
+
+  const savePackageEdit = async () => {
+    if (!editPackage) return;
+    try {
+      await apiPatch(`/api/packages/${editPackage.id}`, {
+        title: editTitle,
+        package_type: editType,
+      });
+      if (selectedPackage?.id === editPackage.id) {
+        setSelectedPackage({
+          ...selectedPackage,
+          title: editTitle,
+          package_type: editType,
+        });
+      }
+      setEditPackage(null);
+      setNotice("资源包已更新");
+      await refreshPackages();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const deleteResourcePackage = async (pkg: PackageItem) => {
+    if (
+      !window.confirm(
+        `确认删除资源包 #${pkg.id}（${pkg.title ?? "-"}）及其全部条目？`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await apiDelete(`/api/packages/${pkg.id}`);
+      if (selectedPackage?.id === pkg.id) {
+        setSelectedPackage(null);
+        setPackageItems([]);
+      }
+      setNotice(`资源包 #${pkg.id} 已删除`);
+      await refreshPackages();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const openPrunePackage = (pkg: PackageItem) => {
+    setPruneTarget(pkg);
+    setPruneKeepLast("");
+    setPruneMinId("");
+  };
+
+  const submitPrunePackage = async () => {
+    if (!pruneTarget) return;
+    const body: Record<string, unknown> = {};
+    if (pruneKeepLast.trim()) body.keep_last = Number(pruneKeepLast);
+    if (pruneMinId.trim()) body.min_id = Number(pruneMinId);
+    if (Object.keys(body).length === 0) {
+      setError("请填写保留最后条数或最小消息 ID");
+      return;
+    }
+    try {
+      const res = await apiPost<{
+        deleted_items: number;
+        total_items: number;
+        error?: string;
+      }>(`/api/packages/${pruneTarget.id}/prune`, body);
+      if (res.error) {
+        setError(res.error);
+      } else {
+        setNotice(
+          `已清理 ${res.deleted_items} 条旧条目，剩余 ${res.total_items} 条`,
+        );
+        const target = pruneTarget;
+        setPruneTarget(null);
+        await refreshPackages();
+        if (selectedPackage?.id === target.id) {
+          await loadPackageItems(selectedPackage, itemKeyword);
+        }
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const rescanPackage = (pkg: PackageItem) => {
+    setScanChatId(String(pkg.chat_id));
+    setScanTitle(pkg.title ?? "");
+    setScanType(pkg.package_type);
+    setScanIncremental(false);
+    setScanMinId("");
+    setScanMaxId("");
+    setScanStartDate("");
+    setScanEndDate("");
+    setNotice(
+      `已填入资源包 #${pkg.id} 的扫描参数，可设置消息 ID / 日期范围后点击“开始扫描”`,
+    );
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const deletePackageItem = async (pkg: PackageItem, item: PackageRow) => {
+    if (!window.confirm(`确认从资源包删除消息 #${item.message_id}？`)) return;
+    try {
+      await apiDelete(`/api/packages/${pkg.id}/items/${item.id}`);
+      setNotice(`已删除条目 #${item.message_id}`);
+      await refreshPackages();
+      await loadPackageItems(pkg, itemKeyword);
     } catch (e) {
       setError(String(e));
     }
@@ -896,15 +1059,41 @@ export default function App() {
                         </td>
                         <td>{formatTime(p.updated_at)}</td>
                         <td>
-                          <button
-                            className="btn small"
-                            onClick={() => {
-                              setItemKeywordInput("");
-                              loadPackageItems(p, 0, "");
-                            }}
-                          >
-                            查看条目
-                          </button>
+                          <div className="toolbar" style={{ marginBottom: 0 }}>
+                            <button
+                              className="btn small"
+                              onClick={() => {
+                                setItemKeywordInput("");
+                                loadPackageItems(p, "");
+                              }}
+                            >
+                              查看条目
+                            </button>
+                            <button
+                              className="btn small"
+                              onClick={() => openEditPackage(p)}
+                            >
+                              编辑
+                            </button>
+                            <button
+                              className="btn small"
+                              onClick={() => rescanPackage(p)}
+                            >
+                              重扫
+                            </button>
+                            <button
+                              className="btn small"
+                              onClick={() => openPrunePackage(p)}
+                            >
+                              清理
+                            </button>
+                            <button
+                              className="btn small danger"
+                              onClick={() => deleteResourcePackage(p)}
+                            >
+                              删除
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -927,6 +1116,30 @@ export default function App() {
                   </h2>
                   <span className="topbar-spacer" />
                   <button
+                    className="btn small"
+                    onClick={() => openEditPackage(selectedPackage)}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    className="btn small"
+                    onClick={() => openPrunePackage(selectedPackage)}
+                  >
+                    清理旧条目
+                  </button>
+                  <button
+                    className="btn small"
+                    onClick={() => rescanPackage(selectedPackage)}
+                  >
+                    重扫
+                  </button>
+                  <button
+                    className="btn small danger"
+                    onClick={() => deleteResourcePackage(selectedPackage)}
+                  >
+                    删除
+                  </button>
+                  <button
                     className="btn primary"
                     onClick={() => downloadPackageAll(selectedPackage)}
                   >
@@ -941,40 +1154,38 @@ export default function App() {
                     onChange={(e) => setItemKeywordInput(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
-                        loadPackageItems(selectedPackage, 0, itemKeywordInput);
+                        loadPackageItems(selectedPackage, itemKeywordInput);
                       }
                     }}
                   />
                   <button
                     className="btn"
                     onClick={() =>
-                      loadPackageItems(selectedPackage, 0, itemKeywordInput)
+                      loadPackageItems(selectedPackage, itemKeywordInput)
                     }
                   >
                     搜索
+                  </button>
+                  <button className="btn" onClick={toggleItemOrder}>
+                    消息 ID {itemOrder === "asc" ? "升序 ↑" : "降序 ↓"}
                   </button>
                   <span className="topbar-spacer" />
                   <span className="muted">
                     共 {itemTotal} 条
                     {itemKeyword ? `（关键词：${itemKeyword}）` : ""} · 第{" "}
-                    {itemPage + 1}/
-                    {Math.max(1, Math.ceil(itemTotal / ITEM_PAGE_SIZE))} 页
+                    {itemCursors.length} 页
                   </span>
                   <button
                     className="btn small"
-                    disabled={itemPage <= 0}
-                    onClick={() =>
-                      loadPackageItems(selectedPackage, itemPage - 1, itemKeyword)
-                    }
+                    disabled={itemCursors.length <= 1}
+                    onClick={goPrevItemPage}
                   >
                     上一页
                   </button>
                   <button
                     className="btn small"
-                    disabled={(itemPage + 1) * ITEM_PAGE_SIZE >= itemTotal}
-                    onClick={() =>
-                      loadPackageItems(selectedPackage, itemPage + 1, itemKeyword)
-                    }
+                    disabled={!itemHasMore}
+                    onClick={goNextItemPage}
                   >
                     下一页
                   </button>
@@ -1018,6 +1229,14 @@ export default function App() {
                                 }
                               >
                                 加入下载
+                              </button>
+                              <button
+                                className="btn small danger"
+                                onClick={() =>
+                                  deletePackageItem(selectedPackage, item)
+                                }
+                              >
+                                删除
                               </button>
                             </div>
                           </td>
@@ -1196,6 +1415,93 @@ export default function App() {
           </section>
         )}
       </main>
+
+      {editPackage && (
+        <div className="modal-mask" onClick={() => setEditPackage(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <strong>编辑资源包 #{editPackage.id}</strong>
+              <button className="btn small" onClick={() => setEditPackage(null)}>
+                关闭
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="form-grid">
+                <div className="field">
+                  <label>标题</label>
+                  <input
+                    className="input"
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>类型</label>
+                  <select
+                    className="select"
+                    value={editType}
+                    onChange={(e) => setEditType(e.target.value)}
+                  >
+                    <option value="channel">channel</option>
+                    <option value="comment">comment</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>&nbsp;</label>
+                  <button className="btn primary" onClick={savePackageEdit}>
+                    保存
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pruneTarget && (
+        <div className="modal-mask" onClick={() => setPruneTarget(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <strong>清理资源包 #{pruneTarget.id} 旧条目</strong>
+              <button className="btn small" onClick={() => setPruneTarget(null)}>
+                关闭
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="muted" style={{ marginTop: 0 }}>
+                以下条件可任选其一或同时使用，清理后不可恢复。
+                保留最后 N 条适合“只需要最近几百条”的场景。
+              </p>
+              <div className="form-grid">
+                <div className="field">
+                  <label>保留最后 N 条（按消息 ID 倒序）</label>
+                  <input
+                    className="input"
+                    value={pruneKeepLast}
+                    placeholder="例如 500"
+                    onChange={(e) => setPruneKeepLast(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>或：删除消息 ID 小于</label>
+                  <input
+                    className="input"
+                    value={pruneMinId}
+                    placeholder="例如 9741"
+                    onChange={(e) => setPruneMinId(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>&nbsp;</label>
+                  <button className="btn primary" onClick={submitPrunePackage}>
+                    执行清理
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {(detail || detailLoading) && (
         <div className="modal-mask" onClick={() => setDetail(null)}>

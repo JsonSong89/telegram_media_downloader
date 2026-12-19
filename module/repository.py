@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import delete as sa_delete, func, select
 from sqlalchemy.orm import Session
 
 from module.models import (
@@ -307,14 +307,22 @@ def get_package_items(
     offset: int = 0,
     keyword: Optional[str] = None,
     downloaded: Optional[bool] = None,
+    order: str = "asc",
+    cursor: Optional[int] = None,
 ):
-    """List items of a package with optional pagination/filters."""
-    stmt = (
-        select(PackageItem)
-        .where(*_package_items_filters(package_id, keyword, downloaded))
-        .order_by(PackageItem.message_id.asc())
+    """List items of a package with keyset/offset pagination and filters."""
+    conditions = _package_items_filters(package_id, keyword, downloaded)
+    descending = order == "desc"
+    if cursor is not None:
+        if descending:
+            conditions.append(PackageItem.message_id < cursor)
+        else:
+            conditions.append(PackageItem.message_id > cursor)
+    order_by = (
+        PackageItem.message_id.desc() if descending else PackageItem.message_id.asc()
     )
-    if offset:
+    stmt = select(PackageItem).where(*conditions).order_by(order_by)
+    if offset and cursor is None:
         stmt = stmt.offset(offset)
     if limit is not None and limit > 0:
         stmt = stmt.limit(limit)
@@ -357,6 +365,86 @@ def mark_package_items_downloaded(
     for row in rows:
         row.downloaded = True
     return len(rows)
+
+
+def update_package(
+    session: Session,
+    package_id: int,
+    *,
+    title: Optional[str] = None,
+    package_type: Optional[str] = None,
+) -> Optional["Package"]:
+    """Update editable package fields."""
+    row = session.get(Package, package_id)
+    if row is None:
+        return None
+    if title is not None:
+        row.title = title
+    if package_type is not None:
+        row.package_type = package_type
+    row.updated_at = _utcnow()
+    return row
+
+
+def delete_package(session: Session, package_id: int) -> Optional[int]:
+    """Delete a package and all its items; return deleted item count or None."""
+    row = session.get(Package, package_id)
+    if row is None:
+        return None
+    result = session.execute(
+        sa_delete(PackageItem).where(PackageItem.package_id == package_id)
+    )
+    deleted_items = int(getattr(result, "rowcount", 0) or 0)
+    session.delete(row)
+    return deleted_items
+
+
+def prune_package_items(
+    session: Session,
+    package_id: int,
+    *,
+    min_id: Optional[int] = None,
+    before_date: Optional[datetime] = None,
+    keep_last: Optional[int] = None,
+) -> int:
+    """Delete old package items and refresh package totals."""
+    deleted = 0
+    if keep_last is not None and keep_last > 0:
+        cutoff = session.scalars(
+            select(PackageItem.message_id)
+            .where(PackageItem.package_id == package_id)
+            .order_by(PackageItem.message_id.desc())
+            .offset(keep_last - 1)
+            .limit(1)
+        ).first()
+        if cutoff is not None:
+            result = session.execute(
+                sa_delete(PackageItem).where(
+                    PackageItem.package_id == package_id,
+                    PackageItem.message_id < cutoff,
+                )
+            )
+            deleted += int(getattr(result, "rowcount", 0) or 0)
+    if min_id is not None:
+        result = session.execute(
+            sa_delete(PackageItem).where(
+                PackageItem.package_id == package_id,
+                PackageItem.message_id < min_id,
+            )
+        )
+        deleted += int(getattr(result, "rowcount", 0) or 0)
+    if before_date is not None:
+        result = session.execute(
+            sa_delete(PackageItem).where(
+                PackageItem.package_id == package_id,
+                PackageItem.message_date.is_not(None),
+                PackageItem.message_date < before_date,
+            )
+        )
+        deleted += int(getattr(result, "rowcount", 0) or 0)
+    session.flush()
+    refresh_package_totals(session, package_id)
+    return deleted
 
 
 def update_scan_state(

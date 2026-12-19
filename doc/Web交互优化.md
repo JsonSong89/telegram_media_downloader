@@ -87,7 +87,11 @@
   单条 / 全部待下载条目加入下载队列（经 `app.enqueue_download_messages` 回调）
 - `POST /api/packages/scan`：Web 触发频道资源包扫描（后台调度，重复扫描 409）；
   支持 `min_id`/`max_id` 消息 ID 范围与 `start_date`/`end_date` 日期范围过滤
-- `GET /api/packages/<id>/items` 支持分页与过滤：`limit`/`offset`/`keyword`/`downloaded`，返回 `total`
+- `GET /api/packages/<id>/items` 支持 keyset 分页与过滤：`limit`/`cursor`/`order=asc|desc`/
+  `keyword`/`downloaded`，返回 `total`/`has_more`/`next_cursor`（不再用深 offset；缺日期时后台异步回填，不阻塞请求）
+- `PATCH/DELETE /api/packages/<id>`：编辑标题/类型、删除资源包及其条目
+- `POST /api/packages/<id>/prune`：清理旧条目（`keep_last` / `min_id` / `before_date`）
+- `DELETE /api/packages/<id>/items/<item_id>`：删除单个条目
 - `GET /app`（及 `/`）：托管构建后的 React SPA（`web/` 源码，`npm install && npm run build` 已验证通过，产物提交到 `module/static/spa`）；
   `/` 在 SPA 已构建时直接渲染 SPA，未构建时回退旧 layui 模板
 - 未登录访问 `/api/*` 返回 JSON 401（页面访问仍重定向 `/login`），SPA 收到 401 自动跳登录页
@@ -104,7 +108,8 @@
 - 任务：`/api/tasks` 分页查询，支持状态/频道过滤
 - 历史：`/api/history` 查询，支持状态/频道过滤与移除去重指纹
 - 资源包：触发频道扫描（支持消息 ID / 日期范围过滤）、资源包列表/条目查看
-  （分页、文件名搜索、消息日期、查看全量 JSON 详情、单条/全部加入下载）
+  （keyset 翻页、ID 升降序切换、文件名搜索、消息日期、查看全量 JSON 详情、单条/全部加入下载）、
+  资源包编辑/删除/清理旧条目/重扫、条目删除
 - 关键词规则：独立页面，说明条件语义（必须/包含/排除）与当前状态（P2 监控任务未接入），
   支持新增/启停/删除规则
 - 配置：`/api/config` 脱敏配置展示
@@ -133,6 +138,8 @@
 - 2026-12-18：配置页数据源明确为 `config.yaml`（yaml 只放配置，动态状态在 MySQL）。
 - 2026-12-18：落地 Web 后端 JSON API（status/tasks/history/fingerprints/concurrency/config）
   与安全加固（secret_key/哈希口令/限流/SameSite/同源/脱敏）；React SPA 前端待搭建。
+- 2026-12-19：资源包条目翻页改为 keyset 游标 + 升降序切换；修复翻页慢（移除请求内同步 Telegram 日期回填，
+  改为后台异步）；新增资源包编辑/删除、旧条目清理（keep_last/min_id/before_date）、单条删除与重扫入口。
 - 2026-12-19：资源包条目接口改为分页（默认 100/页，修复此前固定 limit=500 导致只看到前 500 条的问题）；
   扫描支持消息 ID 与日期范围过滤。
 - 2026-12-18：资源包条目新增 `message_date`（迁移 0003，旧条目首次查看时从 Telegram 回填）、

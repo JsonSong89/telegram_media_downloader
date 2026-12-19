@@ -132,6 +132,76 @@ class ScannerTestCase(unittest.TestCase):
             self.assertFalse(match_keyword_rules("bad movie", rules))
             self.assertFalse(match_keyword_rules("anime film", rules))
 
+    def test_package_edit_prune_delete_and_sort(self):
+        client = SimpleNamespace(
+            get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A"))
+        )
+        with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
+            asyncio.run(scan_chat_package(client, 123, incremental=False))
+        app = SimpleNamespace()
+        app.client = None
+        app.loop = mock.MagicMock()
+        web_module._app = app  # pylint: disable=protected-access
+        web_module._flask_app.config["LOGIN_DISABLED"] = True  # pylint: disable=protected-access
+        web_module._flask_app.config["TESTING"] = True  # pylint: disable=protected-access
+        try:
+            flask_client = web_module.get_flask_app().test_client()
+            package_id = flask_client.get("/api/packages?chat_id=123").get_json()[
+                "items"
+            ][0]["id"]
+            resp = flask_client.get(
+                f"/api/packages/{package_id}/items?limit=1&order=asc"
+            )
+            page = resp.get_json()
+            self.assertEqual(page["items"][0]["message_id"], 1)
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["next_cursor"], 1)
+            resp = flask_client.get(
+                f"/api/packages/{package_id}/items"
+                f"?limit=1&order=asc&cursor={page['next_cursor']}"
+            )
+            page2 = resp.get_json()
+            self.assertEqual(page2["items"][0]["message_id"], 3)
+            self.assertFalse(page2["has_more"])
+            resp = flask_client.get(
+                f"/api/packages/{package_id}/items?order=desc"
+            )
+            self.assertEqual(resp.get_json()["items"][0]["message_id"], 3)
+            resp = flask_client.patch(
+                f"/api/packages/{package_id}",
+                json={"title": "新标题", "package_type": "comment"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json()["title"], "新标题")
+            self.assertEqual(resp.get_json()["package_type"], "comment")
+            resp = flask_client.post(
+                f"/api/packages/{package_id}/prune", json={"min_id": 3}
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json()["deleted_items"], 1)
+            self.assertEqual(resp.get_json()["total_items"], 1)
+            items = flask_client.get(
+                f"/api/packages/{package_id}/items"
+            ).get_json()["items"]
+            self.assertEqual(len(items), 1)
+            item_id = items[0]["id"]
+            resp = flask_client.delete(
+                f"/api/packages/{package_id}/items/{item_id}"
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.get_json()["deleted"])
+            resp = flask_client.post(
+                f"/api/packages/{package_id}/prune", json={}
+            )
+            self.assertEqual(resp.status_code, 400)
+            resp = flask_client.delete(f"/api/packages/{package_id}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.get_json()["deleted"])
+            resp = flask_client.delete(f"/api/packages/{package_id}")
+            self.assertEqual(resp.status_code, 404)
+        finally:
+            web_module._app = None  # pylint: disable=protected-access
+
     def test_web_packages_endpoint(self):
         client = SimpleNamespace(get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A")))
         with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
