@@ -329,6 +329,26 @@ def get_package_items(
     return list(session.scalars(stmt).all())
 
 
+def update_package_item_dates(
+    session: Session, package_id: int, dates: Dict[int, datetime]
+) -> int:
+    """Fill missing message_date values for package items."""
+    if not dates:
+        return 0
+    rows = session.scalars(
+        select(PackageItem).where(
+            PackageItem.package_id == package_id,
+            PackageItem.message_id.in_(list(dates.keys())),
+        )
+    ).all()
+    updated = 0
+    for row in rows:
+        if row.message_date is None and row.message_id in dates:
+            row.message_date = dates[row.message_id]
+            updated += 1
+    return updated
+
+
 def count_package_items(
     session: Session,
     package_id: int,

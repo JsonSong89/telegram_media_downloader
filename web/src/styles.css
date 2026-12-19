@@ -386,12 +386,150 @@ td.filename {
   border-color: var(--accent);
 }
 
-@media (max-width: 640px) {
+@media (max-width: 768px) {
+  body {
+    font-size: 13px;
+  }
+
   .content {
+    padding: 10px;
+  }
+
+  .topbar {
+    padding: 8px 10px;
+    gap: 6px;
+    position: static;
+  }
+
+  .brand {
+    width: 100%;
+    font-size: 15px;
+    margin-right: 0;
+  }
+
+  .topbar .pill {
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+
+  .tabs {
+    padding: 6px 10px 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tab-btn {
+    white-space: nowrap;
+    padding: 8px 12px;
+    flex: 0 0 auto;
+  }
+
+  .panel {
+    padding: 12px;
+    margin-bottom: 12px;
+  }
+
+  .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .card {
+    padding: 10px 12px;
+  }
+
+  .card-value {
+    font-size: 16px;
+  }
+
+  .toolbar {
+    gap: 6px;
+  }
+
+  .toolbar .topbar-spacer {
+    display: none;
+  }
+
+  .toolbar .input,
+  .toolbar .select {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+
+  .input,
+  .select {
+    min-width: 0;
+    padding: 8px 10px;
+  }
+
+  .btn {
+    padding: 7px 11px;
+  }
+
+  .btn.small {
+    padding: 5px 9px;
+  }
+
+  .form-grid,
+  .kv-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .kv-row {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .kv-key {
+    min-width: 0;
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    margin: 0 -4px;
+    padding: 0 4px 4px;
+  }
+
+  .table-wrap table {
+    width: max-content;
+    min-width: 720px;
+  }
+
+  th,
+  td {
+    padding: 8px;
+    font-size: 12px;
+  }
+
+  td.filename {
+    min-width: 200px;
+    max-width: 280px;
+  }
+
+  .modal-mask {
+    padding: 8px;
+  }
+
+  .modal {
+    width: 100%;
+    max-height: 90vh;
+  }
+
+  .modal-header,
+  .modal-body {
     padding: 12px;
   }
-  .topbar {
-    padding: 10px 12px;
+
+  .json-view {
+    font-size: 11px;
   }
 }
 

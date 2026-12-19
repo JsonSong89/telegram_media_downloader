@@ -47,6 +47,7 @@ from module.repository import (
     refresh_package_totals,
     save_keyword_rule,
     update_package,
+    update_package_item_dates,
 )
 from module.scanner import scan_chat_package
 from module.throttle import throttle
@@ -60,6 +61,7 @@ from module.download_stat import (
 from utils.crypto import AesBase64
 from utils.format import format_byte
 
+_log = logging.getLogger(__name__)
 log = logging.getLogger("werkzeug")
 log.setLevel(logging.ERROR)
 
@@ -684,35 +686,39 @@ def _run_on_app_loop(coro, timeout: float = 10.0):
     return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
 
 
-def _schedule_package_date_backfill(package_id: int, message_ids) -> None:
-    """Schedule non-blocking background date backfill for package items."""
+def _schedule_package_date_backfill(package_id: int) -> bool:
+    """Schedule non-blocking background date backfill for all missing items."""
     if package_id in _date_backfill_in_progress:
-        return
+        return True
     if _app is None or getattr(_app, "client", None) is None:
-        return
+        return False
     loop = getattr(_app, "loop", None)
     if not isinstance(loop, asyncio.AbstractEventLoop) or not loop.is_running():
-        return
-    ids = list(message_ids)
-    if not ids:
-        return
+        return False
     try:
         database = get_database()
         with database.session() as session:
-            rows = get_package_items(session, package_id)
-            chat_id = next(
-                (row.chat_id for row in rows if row.message_id in ids), None
-            )
-        if chat_id is None:
-            return
+            rows = [
+                row
+                for row in get_package_items(session, package_id)
+                if row.message_date is None
+            ]
+        if not rows:
+            return False
+        chat_id = rows[0].chat_id
+        ids = [row.message_id for row in rows]
 
         async def _fetch_dates():
             client = _app.client
             for index in range(0, len(ids), 200):
                 batch = ids[index : index + 200]
-                messages = await client.get_messages(
-                    chat_id=chat_id, message_ids=batch
-                )
+                try:
+                    messages = await client.get_messages(
+                        chat_id=chat_id, message_ids=batch
+                    )
+                except Exception as exc:  # pylint: disable=broad-except
+                    _log.warning("回填资源包条目日期失败: %s", exc)
+                    continue
                 if not isinstance(messages, list):
                     messages = [messages]
                 dates = {
@@ -723,9 +729,7 @@ def _schedule_package_date_backfill(package_id: int, message_ids) -> None:
                 if not dates:
                     continue
                 with database.session() as session:
-                    for item in get_package_items(session, package_id):
-                        if item.message_date is None and item.message_id in dates:
-                            item.message_date = dates[item.message_id]
+                    update_package_item_dates(session, package_id, dates)
 
         future = asyncio.run_coroutine_threadsafe(_fetch_dates(), loop)
         _date_backfill_in_progress.add(package_id)
@@ -734,8 +738,9 @@ def _schedule_package_date_backfill(package_id: int, message_ids) -> None:
             _date_backfill_in_progress.discard(package_id)
 
         future.add_done_callback(_done)
+        return True
     except Exception:  # pylint: disable=broad-except
-        return
+        return False
 
 
 def _serialize_package(row) -> dict:
@@ -801,8 +806,9 @@ def api_package_items(package_id):
     missing_ids = [
         item["message_id"] for item in items if item["message_date"] is None
     ]
+    backfilling = False
     if missing_ids:
-        _schedule_package_date_backfill(package_id, missing_ids)
+        backfilling = _schedule_package_date_backfill(package_id)
     return jsonify(
         {
             "items": items,
@@ -811,6 +817,7 @@ def api_package_items(package_id):
             "order": order,
             "has_more": has_more,
             "next_cursor": next_cursor,
+            "backfilling": backfilling,
         }
     )
 
@@ -840,6 +847,23 @@ def api_package_detail(package_id):
             return jsonify(_serialize_package(row))
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"error": str(exc)}), 503
+
+
+@_flask_app.route(
+    "/api/packages/<int:package_id>/backfill-dates", methods=["POST"]
+)
+@login_required
+def api_package_backfill_dates(package_id):
+    """Schedule background backfill of missing message dates."""
+    try:
+        database = get_database()
+        with database.session() as session:
+            if session.get(Package, package_id) is None:
+                return jsonify({"scheduled": False, "error": "package not found"}), 404
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"scheduled": False, "error": str(exc)}), 503
+    scheduled = _schedule_package_date_backfill(package_id)
+    return jsonify({"scheduled": scheduled})
 
 
 @_flask_app.route("/api/packages/<int:package_id>/prune", methods=["POST"])

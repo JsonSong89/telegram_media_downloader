@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiDelete, apiGet, apiPatch, apiPost } from "./api";
 
 type TabKey =
@@ -212,6 +212,7 @@ export default function App() {
   const [pruneTarget, setPruneTarget] = useState<PackageItem | null>(null);
   const [pruneKeepLast, setPruneKeepLast] = useState("");
   const [pruneMinId, setPruneMinId] = useState("");
+  const backfillRetriesRef = useRef(0);
 
   const [ruleGroup, setRuleGroup] = useState("");
   const [ruleRequired, setRuleRequired] = useState("");
@@ -341,18 +342,27 @@ export default function App() {
         total: number;
         has_more: boolean;
         next_cursor: number | null;
+        backfilling?: boolean;
       }>(`/api/packages/${pkg.id}/items?${params}`);
       setPackageItems(res.items);
       setItemTotal(res.total ?? res.items.length);
       setItemHasMore(Boolean(res.has_more));
       setItemNextCursor(res.next_cursor ?? null);
       setItemKeyword(keyword.trim());
+      if (res.backfilling && backfillRetriesRef.current < 3) {
+        backfillRetriesRef.current += 1;
+        setNotice("正在后台补全消息日期，稍后自动刷新...");
+        window.setTimeout(() => {
+          fetchPackageItems(pkg, cursor, order, keyword);
+        }, 3500);
+      }
     } catch (e) {
       setError(String(e));
     }
   };
 
   const loadPackageItems = async (pkg: PackageItem, keyword = "") => {
+    backfillRetriesRef.current = 0;
     setSelectedPackage(pkg);
     setItemCursors([null]);
     await fetchPackageItems(pkg, null, itemOrder, keyword);
@@ -496,6 +506,36 @@ export default function App() {
       setNotice(`已删除条目 #${item.message_id}`);
       await refreshPackages();
       await loadPackageItems(pkg, itemKeyword);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const backfillPackageDates = async (pkg: PackageItem) => {
+    try {
+      const res = await apiPost<{ scheduled: boolean; error?: string }>(
+        `/api/packages/${pkg.id}/backfill-dates`,
+        {},
+      );
+      if (res.error) {
+        setError(res.error);
+      } else {
+        setNotice(
+          res.scheduled
+            ? "已开始后台补全消息日期，稍后自动刷新..."
+            : "日期已完整，或 Telegram 客户端尚未就绪",
+        );
+        if (res.scheduled) {
+          window.setTimeout(() => {
+            fetchPackageItems(
+              pkg,
+              itemCursors[itemCursors.length - 1],
+              itemOrder,
+              itemKeyword,
+            );
+          }, 3500);
+        }
+      }
     } catch (e) {
       setError(String(e));
     }
@@ -1041,7 +1081,7 @@ export default function App() {
                       <th>条目</th>
                       <th>总大小</th>
                       <th>状态</th>
-                      <th>更新时间</th>
+                      <th>索引更新时间</th>
                       <th />
                     </tr>
                   </thead>
@@ -1169,6 +1209,12 @@ export default function App() {
                   <button className="btn" onClick={toggleItemOrder}>
                     消息 ID {itemOrder === "asc" ? "升序 ↑" : "降序 ↓"}
                   </button>
+                  <button
+                    className="btn"
+                    onClick={() => backfillPackageDates(selectedPackage)}
+                  >
+                    补全日期
+                  </button>
                   <span className="topbar-spacer" />
                   <span className="muted">
                     共 {itemTotal} 条
@@ -1211,7 +1257,11 @@ export default function App() {
                           <td>{item.media_type ?? "-"}</td>
                           <td>{formatBytes(item.file_size)}</td>
                           <td>
-                            {formatTime(item.message_date ?? item.created_at)}
+                            {item.message_date ? (
+                              formatTime(item.message_date)
+                            ) : (
+                              <span className="muted">待回填</span>
+                            )}
                           </td>
                           <td>{item.downloaded ? "是" : "否"}</td>
                           <td>

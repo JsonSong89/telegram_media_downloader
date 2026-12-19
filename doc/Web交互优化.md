@@ -92,6 +92,7 @@
 - `PATCH/DELETE /api/packages/<id>`：编辑标题/类型、删除资源包及其条目
 - `POST /api/packages/<id>/prune`：清理旧条目（`keep_last` / `min_id` / `before_date`）
 - `DELETE /api/packages/<id>/items/<item_id>`：删除单个条目
+- `POST /api/packages/<id>/backfill-dates`：后台补全缺失的消息日期（列表请求也会自动触发全包回填）
 - `GET /app`（及 `/`）：托管构建后的 React SPA（`web/` 源码，`npm install && npm run build` 已验证通过，产物提交到 `module/static/spa`）；
   `/` 在 SPA 已构建时直接渲染 SPA，未构建时回退旧 layui 模板
 - 未登录访问 `/api/*` 返回 JSON 401（页面访问仍重定向 `/login`），SPA 收到 401 自动跳登录页
@@ -138,6 +139,8 @@
 - 2026-12-18：配置页数据源明确为 `config.yaml`（yaml 只放配置，动态状态在 MySQL）。
 - 2026-12-18：落地 Web 后端 JSON API（status/tasks/history/fingerprints/concurrency/config）
   与安全加固（secret_key/哈希口令/限流/SameSite/同源/脱敏）；React SPA 前端待搭建。
+- 2026-12-19：资源包条目日期只显示 Telegram 消息日期（不再回退到入库时间）；缺失日期改为全包后台回填并自动刷新；
+  移动端样式优化（顶部/标签横向滚动、工具栏自适应、表格横向滚动不挤压、弹窗与表单单列）。
 - 2026-12-19：资源包条目翻页改为 keyset 游标 + 升降序切换；修复翻页慢（移除请求内同步 Telegram 日期回填，
   改为后台异步）；新增资源包编辑/删除、旧条目清理（keep_last/min_id/before_date）、单条删除与重扫入口。
 - 2026-12-19：资源包条目接口改为分页（默认 100/页，修复此前固定 limit=500 导致只看到前 500 条的问题）；
