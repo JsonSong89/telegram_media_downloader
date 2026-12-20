@@ -68,6 +68,11 @@ app = Application(CONFIG_NAME, DATA_FILE_NAME, APPLICATION_NAME)
 queue: asyncio.Queue = asyncio.Queue()
 RETRY_TIME_OUT = 3
 RETRY_BACKOFF_BASE = 10
+_FILE_REFERENCE_ERRORS = (
+    pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired,
+    pyrogram.errors.exceptions.bad_request_400.FileReferenceInvalid,
+    pyrogram.errors.exceptions.bad_request_400.FileReferenceEmpty,
+)
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
@@ -258,20 +263,25 @@ async def pending_queue_loop(client: pyrogram.client.Client):
                 continue
             job = _claim_next_pending_job()
             if job is not None:
-                payload = job["payload"]
-                message_id = payload.get("message_id")
-                node = payload_to_task_node(payload)
-                node.client = client
-                message = await client.get_messages(
-                    chat_id=node.chat_id, message_ids=message_id
-                )
-                if not message or getattr(message, "empty", False):
-                    _mark_job_failed(job["task_key"], "message not found")
-                    continue
-                node.total_task += 1
-                node.download_status[message_id] = DownloadStatus.Downloading
-                node.is_running = True
-                await queue.put((message, node))
+                task_key = job["task_key"]
+                try:
+                    payload = job["payload"]
+                    message_id = payload.get("message_id")
+                    node = payload_to_task_node(payload)
+                    node.client = client
+                    message = await client.get_messages(
+                        chat_id=node.chat_id, message_ids=message_id
+                    )
+                    if not message or getattr(message, "empty", False):
+                        _mark_job_failed(task_key, "message not found")
+                    else:
+                        node.total_task += 1
+                        node.download_status[message_id] = DownloadStatus.Downloading
+                        node.is_running = True
+                        await queue.put((message, node))
+                except Exception as job_exc:  # pylint: disable=broad-except
+                    logger.warning(f"待处理任务队列异常: {job_exc}")
+                    _mark_job_failed(task_key, f"queue failed: {job_exc}")
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(f"待处理任务队列异常: {exc}")
         await asyncio.sleep(2)
@@ -692,7 +702,16 @@ async def download_media(
     task_start_time: float = time.time()
     media_size = 0
     _media = None
-    message = await fetch_message(client, message)
+    original_message_id = getattr(message, "id", None)
+    try:
+        message = await fetch_message(client, message)
+    except Exception as e:
+        logger.error(
+            f"Message[{original_message_id}]: "
+            f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
+            exc_info=True,
+        )
+        return DownloadStatus.FailedDownload, None
     try:
         for _type in media_types:
             _media = getattr(message, _type, None)
@@ -761,18 +780,31 @@ async def download_media(
                 _move_to_download_path(temp_download_path, file_name)
                 # TODO: if not exist file size or media
                 return DownloadStatus.SuccessDownload, file_name
-        except pyrogram.errors.exceptions.bad_request_400.BadRequest:
+        except _FILE_REFERENCE_ERRORS:
             logger.warning(
                 f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
             )
             await asyncio.sleep(RETRY_TIME_OUT)
-            message = await fetch_message(client, message)
+            try:
+                message = await fetch_message(client, message)
+            except Exception as fetch_err:
+                logger.error(
+                    f"Message[{message.id}]: refetch failed: {fetch_err}",
+                    exc_info=True,
+                )
+                break
             if _check_timeout(retry, message.id):
                 # pylint: disable = C0301
                 logger.error(
                     f"Message[{message.id}]: "
                     f"{_t('file reference expired for 3 retries, download skipped.')}"
                 )
+        except pyrogram.errors.exceptions.bad_request_400.BadRequest as bad_err:
+            logger.error(
+                f"Message[{message.id}]: BadRequest: {bad_err}",
+                exc_info=True,
+            )
+            break
         except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
             throttle.set_cooldown(wait_err.value)
             notify("flood_wait", f"Message[{message.id}] FloodWait {wait_err.value}s")
@@ -845,6 +877,7 @@ def _check_config() -> bool:
 async def worker(client: pyrogram.client.Client):
     """Work for download task"""
     while app.is_running:
+        item = None
         try:
             item = await queue.get()
             message = item[0]
@@ -870,6 +903,16 @@ async def worker(client: pyrogram.client.Client):
                 )
         except Exception as e:
             logger.exception(f"{e}")
+            if item is not None:
+                message = item[0]
+                node = item[1]
+                try:
+                    node.download_status[message.id] = DownloadStatus.FailedDownload
+                    _finish_message_job(
+                        node, message.id, DownloadStatus.FailedDownload
+                    )
+                except Exception as finish_err:  # pylint: disable=broad-except
+                    logger.warning(f"更新失败任务状态出错: {finish_err}")
 
 
 async def download_chat_task(

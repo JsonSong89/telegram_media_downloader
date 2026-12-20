@@ -11,6 +11,7 @@ from typing import List, Union
 import mock
 import pyrogram
 
+import media_downloader
 from media_downloader import (
     _can_download,
     _check_config,
@@ -337,6 +338,8 @@ class MockClient:
     async def download_media(self, *args, **kwargs):
         mock_message = args[0]
         if mock_message.id in [7, 8]:
+            raise pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired()
+        elif mock_message.id == 423:
             raise pyrogram.errors.exceptions.bad_request_400.BadRequest
         elif mock_message.id == 9:
             raise pyrogram.errors.exceptions.unauthorized_401.Unauthorized
@@ -860,6 +863,139 @@ class MediaDownloaderTestCase(unittest.TestCase):
             )
         )
         self.assertEqual((DownloadStatus.FailedDownload, None), result)
+
+        # Generic BadRequest must not be mislabeled as file reference expiry
+        message = MockMessage(
+            id=423,
+            media=True,
+            video=MockVideo(
+                file_name="sample_video.mov",
+                mime_type="video/mov",
+            ),
+        )
+        result = self.loop.run_until_complete(
+            async_download_media(
+                client, message, ["video", "photo"], {"video": ["all"]}
+            )
+        )
+        self.assertEqual((DownloadStatus.FailedDownload, None), result)
+        self.assertTrue(
+            any(
+                "BadRequest" in str(call.args[0])
+                for call in mock_logger.error.call_args_list
+            )
+        )
+
+    @mock.patch("media_downloader.logger")
+    def test_download_media_fetch_failure(self, mock_logger):
+        rest_app(MOCK_CONF)
+        client = MockClient()
+        message = MockMessage(
+            id=424,
+            media=True,
+            video=MockVideo(
+                file_name="sample_video.mov",
+                mime_type="video/mov",
+            ),
+        )
+
+        async def failing_fetch(*args, **kwargs):
+            raise TimeoutError("session stuck")
+
+        with mock.patch("media_downloader.fetch_message", new=failing_fetch):
+            result = self.loop.run_until_complete(
+                async_download_media(
+                    client, message, ["video", "photo"], {"video": ["all"]}
+                )
+            )
+        self.assertEqual((DownloadStatus.FailedDownload, None), result)
+        mock_logger.error.assert_called()
+
+    @mock.patch("media_downloader._finish_message_job")
+    @mock.patch("media_downloader.download_task")
+    @mock.patch("media_downloader.logger")
+    def test_worker_marks_failed_on_exception(
+        self, mock_logger, mock_download_task, mock_finish_job
+    ):
+        rest_app(MOCK_CONF)
+        app.is_running = True
+
+        async def boom(*args, **kwargs):
+            raise TimeoutError("session stuck")
+
+        mock_download_task.side_effect = boom
+        node = TaskNode(chat_id=8654123)
+        message = MockMessage(
+            id=999,
+            media=True,
+            video=MockVideo(file_name="x.mp4", mime_type="video/mp4"),
+        )
+        while not media_downloader.queue.empty():
+            media_downloader.queue.get_nowait()
+        media_downloader.queue.put_nowait((message, node))
+
+        async def run_worker():
+            task = asyncio.create_task(worker(MockClient()))
+            await asyncio.sleep(0.05)
+            app.is_running = False
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        self.loop.run_until_complete(run_worker())
+        mock_finish_job.assert_called_with(
+            node, 999, DownloadStatus.FailedDownload
+        )
+
+    @mock.patch("media_downloader.throttle.is_cooling_down", return_value=False)
+    @mock.patch("media_downloader._mark_job_failed")
+    @mock.patch("media_downloader._claim_next_pending_job")
+    @mock.patch("media_downloader.logger")
+    def test_pending_queue_marks_failed_on_fetch_error(
+        self, mock_logger, mock_claim, mock_mark_failed, mock_cooling
+    ):
+        rest_app(MOCK_CONF)
+        app.is_running = True
+        mock_claim.side_effect = [
+            {
+                "task_key": "msg:8654123:1000",
+                "payload": {
+                    "chat_id": 8654123,
+                    "message_id": 1000,
+                    "task_type": "Download",
+                },
+            },
+            None,
+        ]
+
+        class FailingClient:
+            async def get_messages(self, *args, **kwargs):
+                raise TimeoutError("dc5 stuck")
+
+        real_sleep = asyncio.sleep
+
+        async def no_sleep(*args, **kwargs):
+            await real_sleep(0)
+
+        with mock.patch("media_downloader.asyncio.sleep", new=no_sleep):
+            async def run_loop():
+                task = asyncio.create_task(
+                    media_downloader.pending_queue_loop(FailingClient())
+                )
+                await real_sleep(0.05)
+                app.is_running = False
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            self.loop.run_until_complete(run_loop())
+        mock_mark_failed.assert_called_with(
+            "msg:8654123:1000", "queue failed: dc5 stuck"
+        )
 
     @mock.patch("media_downloader.HookClient", new=MockClient)
     @mock.patch("media_downloader.asyncio.Queue.put")
