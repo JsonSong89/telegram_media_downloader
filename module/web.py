@@ -779,6 +779,8 @@ def api_package_items(package_id):
     downloaded = None
     if downloaded_raw is not None and downloaded_raw != "":
         downloaded = downloaded_raw.lower() in ("1", "true", "yes")
+    types = request.args.get("types") or None
+    exclude_types = request.args.get("exclude_types") or None
 
     try:
         database = get_database()
@@ -792,9 +794,16 @@ def api_package_items(package_id):
                 downloaded=downloaded,
                 order=order,
                 cursor=cursor,
+                types=types,
+                exclude_types=exclude_types,
             )
             total = count_package_items(
-                session, package_id, keyword=keyword, downloaded=downloaded
+                session,
+                package_id,
+                keyword=keyword,
+                downloaded=downloaded,
+                types=types,
+                exclude_types=exclude_types,
             )
             items = [_serialize_package_item(row) for row in rows]
     except Exception as exc:  # pylint: disable=broad-except
@@ -818,6 +827,8 @@ def api_package_items(package_id):
             "has_more": has_more,
             "next_cursor": next_cursor,
             "backfilling": backfilling,
+            "types": types,
+            "exclude_types": exclude_types,
         }
     )
 

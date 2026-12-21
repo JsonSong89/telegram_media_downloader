@@ -4,8 +4,10 @@ import os
 import platform
 import queue
 import sys
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 from typing import List, Union
 
 import mock
@@ -910,6 +912,141 @@ class MediaDownloaderTestCase(unittest.TestCase):
             )
         self.assertEqual((DownloadStatus.FailedDownload, None), result)
         mock_logger.error.assert_called()
+
+    def test_download_media_resumes_partial_file(self):
+        rest_app(MOCK_CONF)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.save_path = tmpdir
+            app.temp_save_path = os.path.join(tmpdir, "temp")
+            node = TaskNode(chat_id=-123)
+            message = MockMessage(
+                id=500,
+                media=True,
+                video=MockVideo(
+                    file_name="resume.mp4",
+                    mime_type="video/mp4",
+                    file_size=12,
+                ),
+            )
+            data = b"abcdefghijkl"
+            _, temp_file_name, _ = self.loop.run_until_complete(
+                _get_media_meta(-123, message, message.video, "video")
+            )
+            part_path = media_downloader._partial_path(temp_file_name)
+            os.makedirs(os.path.dirname(part_path), exist_ok=True)
+            with open(part_path, "wb") as fh:
+                fh.write(data[:6])
+
+            class ResumeClient:
+                def __init__(self):
+                    self.offsets = []
+
+                async def get_file(
+                    self, file_id, file_size, limit=0, offset=0, **kwargs
+                ):
+                    self.offsets.append(offset)
+                    start = offset * media_downloader.CHUNK_SIZE
+                    for idx in range(
+                        start, len(data), media_downloader.CHUNK_SIZE
+                    ):
+                        yield data[idx : idx + media_downloader.CHUNK_SIZE]
+
+            async def noop_progress(*args, **kwargs):
+                return None
+
+            client = ResumeClient()
+            with mock.patch.object(
+                media_downloader, "CHUNK_SIZE", new=4
+            ), mock.patch.object(
+                media_downloader.FileId,
+                "decode",
+                side_effect=lambda fid: mock.MagicMock(file_id=fid),
+            ), mock.patch(
+                "media_downloader.update_download_status",
+                new=noop_progress,
+            ):
+                status, result_path = self.loop.run_until_complete(
+                    download_media(
+                        client, message, ["video"], {"video": ["all"]}, node
+                    )
+                )
+            self.assertEqual(status, DownloadStatus.SuccessDownload)
+            self.assertEqual(client.offsets, [1])
+            self.assertTrue(result_path and result_path.endswith("500 - resume.mp4"))
+            with open(result_path, "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
+    def test_download_media_refreshes_reference_and_resumes(self):
+        rest_app(MOCK_CONF)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.save_path = tmpdir
+            app.temp_save_path = os.path.join(tmpdir, "temp")
+            node = TaskNode(chat_id=-123)
+            message = MockMessage(
+                id=501,
+                media=True,
+                video=MockVideo(
+                    file_name="refresh.mp4",
+                    mime_type="video/mp4",
+                    file_size=12,
+                ),
+            )
+            data = b"abcdefghijkl"
+            calls = []
+            fetch_count = {"n": 0}
+
+            class RefreshClient:
+                async def get_file(
+                    self, file_id, file_size, limit=0, offset=0, **kwargs
+                ):
+                    calls.append((file_id, offset))
+                    if len(calls) == 1:
+                        yield data[:4]
+                        raise pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired()
+                    start = offset * media_downloader.CHUNK_SIZE
+                    for idx in range(
+                        start, len(data), media_downloader.CHUNK_SIZE
+                    ):
+                        yield data[idx : idx + media_downloader.CHUNK_SIZE]
+
+            async def refresh_fetch(client, msg):
+                fetch_count["n"] += 1
+                if fetch_count["n"] > 1:
+                    msg.video.file_id = "VIDEO2"
+                return msg
+
+            async def noop_progress(*args, **kwargs):
+                return None
+
+            with mock.patch.object(
+                media_downloader, "CHUNK_SIZE", new=4
+            ), mock.patch.object(
+                media_downloader.FileId,
+                "decode",
+                side_effect=lambda fid: mock.MagicMock(file_id=fid),
+            ), mock.patch(
+                "media_downloader.fetch_message", new=refresh_fetch
+            ), mock.patch(
+                "media_downloader.update_download_status",
+                new=noop_progress,
+            ):
+                status, result_path = self.loop.run_until_complete(
+                    download_media(
+                        RefreshClient(),
+                        message,
+                        ["video"],
+                        {"video": ["all"]},
+                        node,
+                    )
+                )
+            self.assertEqual(status, DownloadStatus.SuccessDownload)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1], 0)
+            self.assertEqual(calls[1][1], 1)
+            self.assertEqual(calls[1][0].file_id, "VIDEO2")
+            self.assertGreaterEqual(fetch_count["n"], 2)
+            with open(result_path, "rb") as fh:
+                self.assertEqual(fh.read(), data)
 
     @mock.patch("media_downloader._finish_message_job")
     @mock.patch("media_downloader.download_task")

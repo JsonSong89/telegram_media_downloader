@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import delete as sa_delete, func, select
+from sqlalchemy import and_, delete as sa_delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from module.models import (
@@ -286,10 +286,93 @@ def list_packages(
     return list(session.scalars(stmt).all())
 
 
+ARCHIVE_EXTENSIONS = (
+    ".zip",
+    ".rar",
+    ".7z",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".xz",
+    ".zst",
+)
+
+_KNOWN_MEDIA_TYPES = (
+    "photo",
+    "video",
+    "animation",
+    "audio",
+    "voice",
+    "video_note",
+    "document",
+)
+
+
+def _normalize_type_tokens(value) -> List[str]:
+    """Normalize comma-separated or iterable type tokens."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        raw_items = value.split(",")
+    else:
+        raw_items = list(value)
+    return [str(item).strip().lower() for item in raw_items if str(item).strip()]
+
+
+def _media_type_expr():
+    """Return non-null media_type expression for SQL comparisons."""
+    return func.coalesce(PackageItem.media_type, "")
+
+
+def _archive_condition():
+    """Match document items whose file name looks like an archive."""
+    name = func.lower(func.coalesce(PackageItem.file_name, ""))
+    return and_(
+        _media_type_expr() == "document",
+        or_(*[name.like(f"%{ext}") for ext in ARCHIVE_EXTENSIONS]),
+    )
+
+
+def _media_type_condition(token: str):
+    """Build SQL condition for a media type or category token."""
+    token = token.strip().lower()
+    media_type = _media_type_expr()
+    simple_types = {
+        "image": ("photo",),
+        "photo": ("photo",),
+        "图片": ("photo",),
+        "video": ("video",),
+        "视频": ("video",),
+        "animation": ("animation",),
+        "gif": ("animation",),
+        "动图": ("animation",),
+        "audio": ("audio", "voice"),
+        "音频": ("audio", "voice"),
+        "voice": ("voice",),
+        "语音": ("voice",),
+        "video_note": ("video_note",),
+        "document": ("document",),
+        "文档": ("document",),
+    }
+    values = simple_types.get(token)
+    if values is not None:
+        if len(values) == 1:
+            return media_type == values[0]
+        return media_type.in_(values)
+    if token in ("archive", "压缩包"):
+        return _archive_condition()
+    if token in ("other", "其他"):
+        return or_(media_type == "", media_type.notin_(_KNOWN_MEDIA_TYPES))
+    return media_type == token
+
+
 def _package_items_filters(
     package_id: int,
     keyword: Optional[str] = None,
     downloaded: Optional[bool] = None,
+    types=None,
+    exclude_types=None,
 ):
     """Build shared WHERE clauses for package item queries."""
     conditions = [PackageItem.package_id == package_id]
@@ -297,6 +380,12 @@ def _package_items_filters(
         conditions.append(PackageItem.file_name.like(f"%{keyword}%"))
     if downloaded is not None:
         conditions.append(PackageItem.downloaded == (1 if downloaded else 0))
+    type_tokens = _normalize_type_tokens(types)
+    if type_tokens:
+        conditions.append(or_(*[_media_type_condition(t) for t in type_tokens]))
+    exclude_tokens = _normalize_type_tokens(exclude_types)
+    if exclude_tokens:
+        conditions.append(~or_(*[_media_type_condition(t) for t in exclude_tokens]))
     return conditions
 
 
@@ -309,9 +398,13 @@ def get_package_items(
     downloaded: Optional[bool] = None,
     order: str = "asc",
     cursor: Optional[int] = None,
+    types=None,
+    exclude_types=None,
 ):
     """List items of a package with keyset/offset pagination and filters."""
-    conditions = _package_items_filters(package_id, keyword, downloaded)
+    conditions = _package_items_filters(
+        package_id, keyword, downloaded, types, exclude_types
+    )
     descending = order == "desc"
     if cursor is not None:
         if descending:
@@ -354,10 +447,12 @@ def count_package_items(
     package_id: int,
     keyword: Optional[str] = None,
     downloaded: Optional[bool] = None,
+    types=None,
+    exclude_types=None,
 ) -> int:
     """Count package items matching filters."""
     stmt = select(func.count()).select_from(PackageItem).where(
-        *_package_items_filters(package_id, keyword, downloaded)
+        *_package_items_filters(package_id, keyword, downloaded, types, exclude_types)
     )
     return int(session.scalar(stmt) or 0)
 

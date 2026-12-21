@@ -88,7 +88,8 @@
 - `POST /api/packages/scan`：Web 触发频道资源包扫描（后台调度，重复扫描 409）；
   支持 `min_id`/`max_id` 消息 ID 范围与 `start_date`/`end_date` 日期范围过滤
 - `GET /api/packages/<id>/items` 支持 keyset 分页与过滤：`limit`/`cursor`/`order=asc|desc`/
-  `keyword`/`downloaded`，返回 `total`/`has_more`/`next_cursor`（不再用深 offset；缺日期时后台异步回填，不阻塞请求）
+  `keyword`/`downloaded`/`types`/`exclude_types`，返回 `total`/`has_more`/`next_cursor`（不再用深 offset；缺日期时后台异步回填，不阻塞请求）；
+  `types`/`exclude_types` 支持逗号分隔的媒体类型或分类（image/photo、video、audio、document、archive、animation、other）
 - `PATCH/DELETE /api/packages/<id>`：编辑标题/类型、删除资源包及其条目
 - `POST /api/packages/<id>/prune`：清理旧条目（`keep_last` / `min_id` / `before_date`）
 - `DELETE /api/packages/<id>/items/<item_id>`：删除单个条目
@@ -145,6 +146,8 @@
   改为后台异步）；新增资源包编辑/删除、旧条目清理（keep_last/min_id/before_date）、单条删除与重扫入口。
 - 2026-12-19：资源包条目接口改为分页（默认 100/页，修复此前固定 limit=500 导致只看到前 500 条的问题）；
   扫描支持消息 ID 与日期范围过滤。
+- 2026-12-20：资源包条目新增媒体类型筛选：可按类型只看（视频/图片/文档/压缩包等），
+  也可勾选隐藏图片、压缩包、音频、动画、文档；分页游标随筛选条件重置。
 - 2026-12-18：资源包条目新增 `message_date`（迁移 0003，旧条目首次查看时从 Telegram 回填）、
   条目详情 JSON 与加入下载能力。
 - 2026-12-18：下载列表增加状态字段（`module/download_stat.py` 记录 downloading/success/failed/skipped，

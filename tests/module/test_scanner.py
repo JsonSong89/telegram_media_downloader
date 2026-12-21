@@ -12,10 +12,14 @@ import module.web as web_module
 from module.database import MysqlConfig, init_database, reset_database
 from module.models import Package, PackageItem, ScanState
 from module.repository import (
+    count_package_items,
+    get_package_items,
     list_keyword_rules,
     list_packages,
     match_keyword_rules,
     save_keyword_rule,
+    upsert_package,
+    upsert_package_item,
 )
 from module.scanner import extract_message_media, scan_chat_package
 
@@ -110,6 +114,58 @@ class ScannerTestCase(unittest.TestCase):
             )
         self.assertEqual(result["scanned"], 1)
         self.assertEqual(result["indexed"], 1)
+
+    def test_package_items_media_type_filters(self):
+        with self.database.session() as session:
+            pkg = upsert_package(session, chat_id=123, title="过滤包")
+            session.flush()
+            entries = [
+                (1, "video", "movie.mp4"),
+                (2, "photo", None),
+                (3, "document", "pack.zip"),
+                (4, "document", "readme.pdf"),
+                (5, "audio", "song.mp3"),
+                (6, "voice", "voice.ogg"),
+                (7, "animation", "anim.gif"),
+                (8, None, "mystery.bin"),
+            ]
+            for mid, media_type, file_name in entries:
+                upsert_package_item(
+                    session,
+                    package_id=pkg.id,
+                    chat_id=123,
+                    message_id=mid,
+                    media_type=media_type,
+                    file_name=file_name,
+                    file_size=10,
+                    file_unique_id=f"u{mid}",
+                )
+            package_id = pkg.id
+        with self.database.session() as session:
+            def mids(**kwargs):
+                rows = get_package_items(
+                    session, package_id, order="asc", **kwargs
+                )
+                return [row.message_id for row in rows]
+
+            self.assertEqual(mids(types=["video"]), [1])
+            self.assertEqual(mids(types="image"), [2])
+            self.assertEqual(mids(types=["archive"]), [3])
+            self.assertEqual(mids(types=["document"]), [3, 4])
+            self.assertEqual(mids(types=["audio"]), [5, 6])
+            self.assertEqual(
+                mids(exclude_types=["image", "archive"]),
+                [1, 4, 5, 6, 7, 8],
+            )
+            self.assertEqual(
+                mids(types=["document"], exclude_types=["archive"]), [4]
+            )
+            self.assertEqual(
+                count_package_items(
+                    session, package_id, exclude_types="image,archive"
+                ),
+                6,
+            )
 
     def test_keyword_rules(self):
         with self.database.session() as session:
@@ -233,6 +289,18 @@ class ScannerTestCase(unittest.TestCase):
             self.assertEqual(len(page["items"]), 1)
             self.assertEqual(page["items"][0]["message_id"], 3)
             item_id = items[0]["id"]
+            resp = flask_client.get(
+                f"/api/packages/{package_id}/items?exclude_types=image"
+            )
+            filtered = resp.get_json()
+            self.assertEqual(filtered["total"], 1)
+            self.assertEqual(filtered["items"][0]["media_type"], "video")
+            resp = flask_client.get(
+                f"/api/packages/{package_id}/items?types=image"
+            )
+            filtered = resp.get_json()
+            self.assertEqual(filtered["total"], 1)
+            self.assertEqual(filtered["items"][0]["media_type"], "photo")
             def _run_detail(coro, timeout=10):
                 coro.close()
                 return _FakeMessage()

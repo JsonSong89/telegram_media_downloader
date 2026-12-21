@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple, Union
 
 import pyrogram
 from loguru import logger
+from pyrogram.file_id import FileId
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 from rich.logging import RichHandler
 
@@ -68,6 +69,8 @@ app = Application(CONFIG_NAME, DATA_FILE_NAME, APPLICATION_NAME)
 queue: asyncio.Queue = asyncio.Queue()
 RETRY_TIME_OUT = 3
 RETRY_BACKOFF_BASE = 10
+CHUNK_SIZE = 1024 * 1024
+MAX_FILE_REF_RETRIES = 3
 _FILE_REFERENCE_ERRORS = (
     pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired,
     pyrogram.errors.exceptions.bad_request_400.FileReferenceInvalid,
@@ -130,6 +133,81 @@ def _move_to_download_path(temp_download_path: str, download_path: str):
     directory, _ = os.path.split(download_path)
     os.makedirs(directory, exist_ok=True)
     shutil.move(temp_download_path, download_path)
+
+
+def _partial_path(temp_file_name: str) -> str:
+    """Return resumable partial file path for a temp target."""
+    return temp_file_name + ".temp"
+
+
+def _partial_size(temp_file_name: str) -> int:
+    """Return bytes already written to the resumable partial file."""
+    try:
+        return os.path.getsize(_partial_path(temp_file_name))
+    except OSError:
+        return 0
+
+
+async def _stream_media_to_temp(
+    client: pyrogram.Client,
+    media,
+    message_id: int,
+    temp_file_name: str,
+    media_size: int,
+    ui_file_name: str,
+    task_start_time: float,
+    node: TaskNode,
+) -> str:
+    """Stream media into ``<temp>.temp`` from existing offset, supporting resume."""
+    part_path = _partial_path(temp_file_name)
+    os.makedirs(os.path.dirname(part_path), exist_ok=True)
+    existing = _partial_size(temp_file_name)
+    if media_size and existing > media_size:
+        os.remove(part_path)
+        existing = 0
+    if media_size and existing == media_size:
+        return part_path
+
+    file_id_obj = FileId.decode(media.file_id)
+    offset_chunks = existing // CHUNK_SIZE
+    skip = existing % CHUNK_SIZE
+    written = existing
+    if existing:
+        await update_download_status(
+            existing,
+            media_size,
+            message_id,
+            ui_file_name,
+            task_start_time,
+            node,
+            client,
+        )
+
+    with open(part_path, "ab" if existing else "wb") as file:
+        async for chunk in client.get_file(
+            file_id_obj, media_size, 0, offset_chunks
+        ):
+            if skip:
+                chunk = chunk[skip:]
+                skip = 0
+            if not chunk:
+                continue
+            file.write(chunk)
+            file.flush()
+            written += len(chunk)
+            await update_download_status(
+                written,
+                media_size,
+                message_id,
+                ui_file_name,
+                task_start_time,
+                node,
+                client,
+            )
+
+    if media_size and written != media_size:
+        raise OSError(f"incomplete download: {written}/{media_size}")
+    return part_path
 
 
 def _message_job_key(node: TaskNode, message_id: int) -> str:
@@ -702,6 +780,7 @@ async def download_media(
     task_start_time: float = time.time()
     media_size = 0
     _media = None
+    selected_media_type = None
     original_message_id = getattr(message, "id", None)
     try:
         message = await fetch_message(client, message)
@@ -746,6 +825,7 @@ async def download_media(
             else:
                 return DownloadStatus.SkipDownload, None
 
+            selected_media_type = _type
             break
     except Exception as e:
         logger.error(
@@ -758,47 +838,86 @@ async def download_media(
         return DownloadStatus.SkipDownload, None
 
     message_id = message.id
-
-    for retry in range(3):
+    attempt = 0
+    file_ref_retries = 0
+    while attempt < 3:
+        attempt += 1
+        retry_index = attempt - 1
+        existing_before = _partial_size(temp_file_name)
         try:
-            temp_download_path = await client.download_media(
-                message,
-                file_name=temp_file_name,
-                progress=update_download_status,
-                progress_args=(
+            if hasattr(client, "get_file"):
+                part_path = await _stream_media_to_temp(
+                    client,
+                    _media,
                     message_id,
+                    temp_file_name,
+                    media_size,
                     ui_file_name,
                     task_start_time,
                     node,
-                    client,
-                ),
-            )
+                )
+                if os.path.exists(temp_file_name):
+                    os.remove(temp_file_name)
+                os.replace(part_path, temp_file_name)
+                temp_download_path = temp_file_name
+            else:
+                temp_download_path = await client.download_media(
+                    message,
+                    file_name=temp_file_name,
+                    progress=update_download_status,
+                    progress_args=(
+                        message_id,
+                        ui_file_name,
+                        task_start_time,
+                        node,
+                        client,
+                    ),
+                )
 
             if temp_download_path and isinstance(temp_download_path, str):
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
                 await asyncio.sleep(0.5)
                 _move_to_download_path(temp_download_path, file_name)
-                # TODO: if not exist file size or media
                 return DownloadStatus.SuccessDownload, file_name
         except _FILE_REFERENCE_ERRORS:
-            logger.warning(
-                f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
-            )
             await asyncio.sleep(RETRY_TIME_OUT)
             try:
                 message = await fetch_message(client, message)
+                refreshed_media = (
+                    getattr(message, selected_media_type, None)
+                    if selected_media_type
+                    else None
+                )
             except Exception as fetch_err:
                 logger.error(
                     f"Message[{message.id}]: refetch failed: {fetch_err}",
                     exc_info=True,
                 )
                 break
-            if _check_timeout(retry, message.id):
+            if refreshed_media is None:
+                logger.error(
+                    f"Message[{message.id}]: refetch failed: "
+                    f"media missing ({selected_media_type})"
+                )
+                break
+            _media = refreshed_media
+            refreshed_size = int(getattr(_media, "file_size", 0) or 0)
+            if refreshed_size:
+                media_size = refreshed_size
+            progressed = _partial_size(temp_file_name) > existing_before
+            file_ref_retries = 0 if progressed else file_ref_retries + 1
+            if file_ref_retries >= MAX_FILE_REF_RETRIES:
                 # pylint: disable = C0301
                 logger.error(
                     f"Message[{message.id}]: "
                     f"{_t('file reference expired for 3 retries, download skipped.')}"
                 )
+                break
+            logger.warning(
+                f"Message[{message.id}]: "
+                f"{_t('file reference expired, refetching')}..."
+            )
+            attempt -= 1
         except pyrogram.errors.exceptions.bad_request_400.BadRequest as bad_err:
             logger.error(
                 f"Message[{message.id}]: BadRequest: {bad_err}",
@@ -810,14 +929,14 @@ async def download_media(
             notify("flood_wait", f"Message[{message.id}] FloodWait {wait_err.value}s")
             node.flood_wait = True
             logger.warning("Message[{}]: FlowWait {}", message.id, wait_err.value)
-            _check_timeout(retry, message.id)
+            _check_timeout(retry_index, message.id)
         except OSError as os_err:
-            backoff = min(RETRY_BACKOFF_BASE * (2**retry), 40)
+            backoff = min(RETRY_BACKOFF_BASE * (2**retry_index), 40)
             logger.warning(
                 f"Message[{message.id}] OSError: {os_err}, retry after {backoff}s"
             )
             await asyncio.sleep(backoff)
-            if _check_timeout(retry, message.id):
+            if _check_timeout(retry_index, message.id):
                 logger.error(
                     f"Message[{message.id}]: OSError retry exhausted, download skipped."
                 )
@@ -828,7 +947,7 @@ async def download_media(
                 f"{_t('retrying after')} {RETRY_TIME_OUT} {_t('seconds')}"
             )
             await asyncio.sleep(RETRY_TIME_OUT)
-            if _check_timeout(retry, message.id):
+            if _check_timeout(retry_index, message.id):
                 logger.error(
                     f"Message[{message.id}]: {_t('Timing out after 3 reties, download skipped.')}"
                 )

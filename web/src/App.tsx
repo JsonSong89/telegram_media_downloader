@@ -102,6 +102,32 @@ type KeywordRule = {
   enabled: boolean;
 };
 
+const EXCLUDE_TYPE_OPTIONS: { key: string; label: string }[] = [
+  { key: "image", label: "图片" },
+  { key: "archive", label: "压缩包" },
+  { key: "audio", label: "音频" },
+  { key: "animation", label: "动画" },
+  { key: "document", label: "文档" },
+];
+
+const TYPE_FILTER_OPTIONS: { key: string; label: string }[] = [
+  { key: "", label: "全部类型" },
+  { key: "video", label: "只看视频" },
+  { key: "image", label: "只看图片" },
+  { key: "audio", label: "只看音频" },
+  { key: "document", label: "只看文档" },
+  { key: "archive", label: "只看压缩包" },
+  { key: "animation", label: "只看动画" },
+  { key: "other", label: "只看其他" },
+];
+
+const TYPE_LABELS: Record<string, string> = Object.fromEntries(
+  [...TYPE_FILTER_OPTIONS, ...EXCLUDE_TYPE_OPTIONS].map((item) => [
+    item.key,
+    item.label.replace(/^只看/, ""),
+  ]),
+);
+
 const TABS: { key: TabKey; label: string }[] = [
   { key: "overview", label: "概览" },
   { key: "downloads", label: "下载" },
@@ -206,6 +232,8 @@ export default function App() {
   const [itemOrder, setItemOrder] = useState<"asc" | "desc">("asc");
   const [itemKeyword, setItemKeyword] = useState("");
   const [itemKeywordInput, setItemKeywordInput] = useState("");
+  const [itemTypeFilter, setItemTypeFilter] = useState("");
+  const [itemExcludeTypes, setItemExcludeTypes] = useState<string[]>([]);
   const [editPackage, setEditPackage] = useState<PackageItem | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editType, setEditType] = useState("channel");
@@ -329,6 +357,8 @@ export default function App() {
     cursor: number | null,
     order: "asc" | "desc",
     keyword: string,
+    types: string = itemTypeFilter,
+    excludeTypes: string[] = itemExcludeTypes,
   ) => {
     try {
       const params = new URLSearchParams({
@@ -337,6 +367,8 @@ export default function App() {
       });
       if (cursor !== null) params.set("cursor", String(cursor));
       if (keyword.trim()) params.set("keyword", keyword.trim());
+      if (types) params.set("types", types);
+      if (excludeTypes.length) params.set("exclude_types", excludeTypes.join(","));
       const res = await apiGet<{
         items: PackageRow[];
         total: number;
@@ -349,11 +381,13 @@ export default function App() {
       setItemHasMore(Boolean(res.has_more));
       setItemNextCursor(res.next_cursor ?? null);
       setItemKeyword(keyword.trim());
+      setItemTypeFilter(types);
+      setItemExcludeTypes(excludeTypes);
       if (res.backfilling && backfillRetriesRef.current < 3) {
         backfillRetriesRef.current += 1;
         setNotice("正在后台补全消息日期，稍后自动刷新...");
         window.setTimeout(() => {
-          fetchPackageItems(pkg, cursor, order, keyword);
+          fetchPackageItems(pkg, cursor, order, keyword, types, excludeTypes);
         }, 3500);
       }
     } catch (e) {
@@ -361,17 +395,29 @@ export default function App() {
     }
   };
 
-  const loadPackageItems = async (pkg: PackageItem, keyword = "") => {
+  const loadPackageItems = async (
+    pkg: PackageItem,
+    keyword = "",
+    types: string = itemTypeFilter,
+    excludeTypes: string[] = itemExcludeTypes,
+  ) => {
     backfillRetriesRef.current = 0;
     setSelectedPackage(pkg);
     setItemCursors([null]);
-    await fetchPackageItems(pkg, null, itemOrder, keyword);
+    await fetchPackageItems(pkg, null, itemOrder, keyword, types, excludeTypes);
   };
 
   const goNextItemPage = async () => {
     if (!selectedPackage || !itemHasMore || itemNextCursor === null) return;
     const cursor = itemNextCursor;
-    await fetchPackageItems(selectedPackage, cursor, itemOrder, itemKeyword);
+    await fetchPackageItems(
+      selectedPackage,
+      cursor,
+      itemOrder,
+      itemKeyword,
+      itemTypeFilter,
+      itemExcludeTypes,
+    );
     setItemCursors((prev) => [...prev, cursor]);
   };
 
@@ -383,6 +429,8 @@ export default function App() {
       nextCursors[nextCursors.length - 1],
       itemOrder,
       itemKeyword,
+      itemTypeFilter,
+      itemExcludeTypes,
     );
     setItemCursors(nextCursors);
   };
@@ -392,8 +440,41 @@ export default function App() {
     setItemOrder(nextOrder);
     if (selectedPackage) {
       setItemCursors([null]);
-      await fetchPackageItems(selectedPackage, null, nextOrder, itemKeyword);
+      await fetchPackageItems(
+        selectedPackage,
+        null,
+        nextOrder,
+        itemKeyword,
+        itemTypeFilter,
+        itemExcludeTypes,
+      );
     }
+  };
+
+  const applyTypeFilter = async (
+    types: string,
+    excludeTypes: string[] = itemExcludeTypes,
+  ) => {
+    setItemTypeFilter(types);
+    setItemExcludeTypes(excludeTypes);
+    if (selectedPackage) {
+      setItemCursors([null]);
+      await fetchPackageItems(
+        selectedPackage,
+        null,
+        itemOrder,
+        itemKeywordInput,
+        types,
+        excludeTypes,
+      );
+    }
+  };
+
+  const toggleExcludeType = async (token: string) => {
+    const next = itemExcludeTypes.includes(token)
+      ? itemExcludeTypes.filter((t) => t !== token)
+      : [...itemExcludeTypes, token];
+    await applyTypeFilter(itemTypeFilter, next);
   };
 
   const openEditPackage = (pkg: PackageItem) => {
@@ -476,7 +557,12 @@ export default function App() {
         setPruneTarget(null);
         await refreshPackages();
         if (selectedPackage?.id === target.id) {
-          await loadPackageItems(selectedPackage, itemKeyword);
+          await loadPackageItems(
+            selectedPackage,
+            itemKeyword,
+            itemTypeFilter,
+            itemExcludeTypes,
+          );
         }
       }
     } catch (e) {
@@ -505,7 +591,7 @@ export default function App() {
       await apiDelete(`/api/packages/${pkg.id}/items/${item.id}`);
       setNotice(`已删除条目 #${item.message_id}`);
       await refreshPackages();
-      await loadPackageItems(pkg, itemKeyword);
+      await loadPackageItems(pkg, itemKeyword, itemTypeFilter, itemExcludeTypes);
     } catch (e) {
       setError(String(e));
     }
@@ -532,6 +618,8 @@ export default function App() {
               itemCursors[itemCursors.length - 1],
               itemOrder,
               itemKeyword,
+              itemTypeFilter,
+              itemExcludeTypes,
             );
           }, 3500);
         }
@@ -1209,6 +1297,18 @@ export default function App() {
                   <button className="btn" onClick={toggleItemOrder}>
                     消息 ID {itemOrder === "asc" ? "升序 ↑" : "降序 ↓"}
                   </button>
+                  <select
+                    className="select"
+                    value={itemTypeFilter}
+                    onChange={(e) => applyTypeFilter(e.target.value)}
+                    aria-label="媒体类型过滤"
+                  >
+                    {TYPE_FILTER_OPTIONS.map((option) => (
+                      <option key={option.key || "all"} value={option.key}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     className="btn"
                     onClick={() => backfillPackageDates(selectedPackage)}
@@ -1218,8 +1318,16 @@ export default function App() {
                   <span className="topbar-spacer" />
                   <span className="muted">
                     共 {itemTotal} 条
-                    {itemKeyword ? `（关键词：${itemKeyword}）` : ""} · 第{" "}
-                    {itemCursors.length} 页
+                    {itemKeyword ? `（关键词：${itemKeyword}）` : ""}
+                    {itemTypeFilter
+                      ? ` · 类型：${TYPE_LABELS[itemTypeFilter] ?? itemTypeFilter}`
+                      : ""}
+                    {itemExcludeTypes.length
+                      ? ` · 隐藏：${itemExcludeTypes
+                          .map((t) => TYPE_LABELS[t] ?? t)
+                          .join("/")}`
+                      : ""}{" "}
+                    · 第 {itemCursors.length} 页
                   </span>
                   <button
                     className="btn small"
@@ -1235,6 +1343,27 @@ export default function App() {
                   >
                     下一页
                   </button>
+                </div>
+                <div className="toolbar">
+                  <span className="muted">隐藏类型：</span>
+                  {EXCLUDE_TYPE_OPTIONS.map((option) => (
+                    <label className="checkbox-row" key={option.key}>
+                      <input
+                        type="checkbox"
+                        checked={itemExcludeTypes.includes(option.key)}
+                        onChange={() => toggleExcludeType(option.key)}
+                      />
+                      {option.label}
+                    </label>
+                  ))}
+                  {(itemTypeFilter || itemExcludeTypes.length > 0) && (
+                    <button
+                      className="btn small"
+                      onClick={() => applyTypeFilter("", [])}
+                    >
+                      清除类型筛选
+                    </button>
+                  )}
                 </div>
                 <div className="table-wrap">
                   <table>
