@@ -179,7 +179,12 @@ class TaskNode:
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
         self.flood_wait: bool = False
+        self.flood_wait_ids: set = set()
         self.last_forward_message_id: int = 0
+        self.last_error: Optional[str] = None
+        self.last_skip_reason: Optional[str] = None
+        self.last_errors: dict = {}
+        self.last_skip_reasons: dict = {}
 
     def skip_msg_id(self, msg_id: int):
         """Skip if message id out of range"""

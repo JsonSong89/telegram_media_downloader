@@ -31,6 +31,8 @@ from media_downloader import (
 from module.app import Application, DownloadStatus, TaskNode
 from module.cloud_drive import CloudDriveConfig
 from module.database import reset_database
+from module.download_stat import DownloadState, set_download_state
+from module.throttle import throttle
 from module.pyrogram_extension import (
     get_extension,
     record_download_status,
@@ -123,6 +125,11 @@ def rest_app(conf: dict):
     app.hide_file_name = False
     app.caption_name_dict: dict = {}
     app.max_concurrent_transmissions: int = 1
+    throttle.reset()
+    set_download_state(DownloadState.Downloading)
+    media_downloader._QUEUE_RETRY_STATE.clear()  # pylint: disable=protected-access
+    media_downloader._processing_count = 0  # pylint: disable=protected-access
+    media_downloader._direct_queued_keys.clear()  # pylint: disable=protected-access
     app.web_host: str = "localhost"
     app.web_port: int = 5000
     app.config_file = "config_test.yaml"
@@ -1114,6 +1121,46 @@ class MediaDownloaderTestCase(unittest.TestCase):
             with open(result_path, "rb") as fh:
                 self.assertEqual(fh.read(), data)
 
+    @mock.patch("media_downloader._mark_message_job_pending")
+    @mock.patch("media_downloader.logger")
+    def test_worker_cancel_requeues_current_job(
+        self, mock_logger, mock_mark_pending
+    ):
+        rest_app(MOCK_CONF)
+        app.is_running = True
+        node = TaskNode(chat_id=8654123)
+        message = MockMessage(
+            id=1001,
+            media=True,
+            video=MockVideo(file_name="x.mp4", mime_type="video/mp4"),
+        )
+        while not media_downloader.queue.empty():
+            media_downloader.queue.get_nowait()
+        media_downloader.queue.put_nowait((message, node))
+        started = asyncio.Event()
+
+        async def hanging_download(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(60)
+
+        async def run_worker():
+            with mock.patch(
+                "media_downloader.download_task", side_effect=hanging_download
+            ):
+                task = asyncio.create_task(worker(MockClient()))
+                await started.wait()
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        self.loop.run_until_complete(run_worker())
+        mock_mark_pending.assert_called_with(node, 1001, error="")
+        self.assertFalse(media_downloader.queue.empty())
+        requeued = media_downloader.queue.get_nowait()
+        self.assertEqual(requeued[0].id, 1001)
+
     @mock.patch("media_downloader._finish_message_job")
     @mock.patch("media_downloader.download_task")
     @mock.patch("media_downloader.logger")
@@ -1149,29 +1196,28 @@ class MediaDownloaderTestCase(unittest.TestCase):
 
         self.loop.run_until_complete(run_worker())
         mock_finish_job.assert_called_with(
-            node, 999, DownloadStatus.FailedDownload
+            node, 999, DownloadStatus.FailedDownload, error="session stuck"
         )
 
     @mock.patch("media_downloader.throttle.is_cooling_down", return_value=False)
+    @mock.patch("media_downloader._mark_job_pending")
     @mock.patch("media_downloader._mark_job_failed")
     @mock.patch("media_downloader._claim_next_pending_job")
     @mock.patch("media_downloader.logger")
-    def test_pending_queue_marks_failed_on_fetch_error(
-        self, mock_logger, mock_claim, mock_mark_failed, mock_cooling
+    def test_pending_queue_retries_then_fails_on_fetch_error(
+        self, mock_logger, mock_claim, mock_mark_failed, mock_mark_pending, mock_cooling
     ):
         rest_app(MOCK_CONF)
         app.is_running = True
-        mock_claim.side_effect = [
-            {
-                "task_key": "msg:8654123:1000",
-                "payload": {
-                    "chat_id": 8654123,
-                    "message_id": 1000,
-                    "task_type": "Download",
-                },
+        job = {
+            "task_key": "msg:8654123:1000",
+            "payload": {
+                "chat_id": 8654123,
+                "message_id": 1000,
+                "task_type": "Download",
             },
-            None,
-        ]
+        }
+        mock_claim.side_effect = [job] * media_downloader.QUEUE_RETRY_MAX + [None]
 
         class FailingClient:
             async def get_messages(self, *args, **kwargs):
@@ -1196,8 +1242,10 @@ class MediaDownloaderTestCase(unittest.TestCase):
                     pass
 
             self.loop.run_until_complete(run_loop())
+        self.assertEqual(mock_mark_pending.call_count, media_downloader.QUEUE_RETRY_MAX - 1)
         mock_mark_failed.assert_called_with(
-            "msg:8654123:1000", "queue failed: dc5 stuck"
+            "msg:8654123:1000",
+            "queue failed after retries: dc5 stuck",
         )
 
     @mock.patch("media_downloader.HookClient", new=MockClient)

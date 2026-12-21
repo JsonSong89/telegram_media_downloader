@@ -74,6 +74,7 @@
 - `GET /api/status`：下载状态/速度、throttle 冷却与限速状态、`tasks` 状态计数、当前并发
 - `GET /api/tasks`：`tasks` 分页查询（status/chat_id/limit/offset），返回 `message_id`（从 payload/task_key 解析）
 - `POST /api/tasks/retry-failed`：把选中的（`task_keys`）或全部（`all: true`）`failed` 消息下载任务重置为 `pending` 并清空 `error`/`finished_at`，由 `pending_queue_loop` 自动重新入队；不处理非 `download_message` 任务
+- `GET /api/tasks` 新增 `task_type` 过滤与 `total` 返回；`POST /api/maintenance/cleanup-temp` 清理超过 `max_age_days`（默认 1 天）的 `.temp/.bak` 临时文件
 - `GET /api/history`：`download_history` 查询（status/chat_id/limit）
 - `DELETE /api/fingerprints/<file_unique_id>`：移除去重指纹
 - `GET/POST /api/concurrency`：读取/调整并发（1–6，调用 `app.set_concurrency` 动态增删 worker）
@@ -152,6 +153,8 @@
 - 2026-12-21：任务页新增失败任务批量恢复：`POST /api/tasks/retry-failed`，支持勾选/全部恢复，重置为 pending 由队列自动重跑。
   恢复后默认断点续传；下载完成/续传校验发现大小不符时自动丢弃断点从头重下一次（仍失败才标记 failed）。
   同时修复目标文件存在但大小不符时误判“已下载跳过”的问题。
+- 2026-12-21：任务页失败任务列表显示总数/截断提示，新增“清理过期临时文件”按钮（调用 `cleanup-temp`）；
+  任务状态计数与错误原因落库展示；并发调整持久化到 config.yaml。
 - 2026-12-18：资源包条目新增 `message_date`（迁移 0003，旧条目首次查看时从 Telegram 回填）、
   条目详情 JSON 与加入下载能力。
 - 2026-12-18：下载列表增加状态字段（`module/download_stat.py` 记录 downloading/success/failed/skipped，

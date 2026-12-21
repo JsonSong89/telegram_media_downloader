@@ -386,18 +386,29 @@ def api_status():
 def api_tasks():
     """List persisted tasks."""
     status = request.args.get("status")
+    task_type = request.args.get("task_type")
     chat_id = request.args.get("chat_id", type=int)
     limit = min(request.args.get("limit", default=50, type=int), 500)
     offset = request.args.get("offset", default=0, type=int)
     items = []
+    total = 0
     try:
         database = get_database()
         with database.session() as session:
-            stmt = select(Task)
+            filters = []
             if status:
-                stmt = stmt.where(Task.status == status)
+                filters.append(Task.status == status)
+            if task_type:
+                filters.append(Task.task_type == task_type)
             if chat_id is not None:
-                stmt = stmt.where(Task.chat_id == chat_id)
+                filters.append(Task.chat_id == chat_id)
+            stmt = select(Task).where(*filters)
+            total = (
+                session.scalar(
+                    select(func.count()).select_from(Task).where(*filters)
+                )
+                or 0
+            )
             stmt = stmt.order_by(Task.created_at.desc()).limit(limit).offset(offset)
             items = [
                 {
@@ -425,8 +436,8 @@ def api_tasks():
                 for row in session.scalars(stmt).all()
             ]
     except Exception as exc:  # pylint: disable=broad-except
-        return jsonify({"items": [], "error": str(exc)}), 503
-    return jsonify({"items": items})
+        return jsonify({"items": [], "total": 0, "error": str(exc)}), 503
+    return jsonify({"items": items, "total": total})
 
 
 @_flask_app.route("/api/tasks/retry-failed", methods=["POST"])
@@ -530,7 +541,49 @@ def api_concurrency():
     _app.max_download_task = value
     if callable(_app.set_concurrency):
         _app.set_concurrency(value)
+    try:
+        _app.config["max_download_task"] = value
+        if getattr(_app, "config_file", ""):
+            _app.update_config(immediate=True)
+    except Exception as exc:  # pylint: disable=broad-except
+        _log.warning("persist max_download_task failed: %s", exc)
     return jsonify({"value": value})
+
+
+@_flask_app.route("/api/maintenance/cleanup-temp", methods=["POST"])
+@login_required
+def api_cleanup_temp():
+    """Delete stale .temp/.bak files older than max_age_days."""
+    data = request.get_json(silent=True) or {}
+    try:
+        max_age_days = float(data.get("max_age_days", 1))
+    except (TypeError, ValueError):
+        return jsonify({"deleted": 0, "error": "invalid max_age_days"}), 400
+    if max_age_days < 0.1:
+        return jsonify({"deleted": 0, "error": "max_age_days too small"}), 400
+    temp_root = _app.temp_save_path if _app else None
+    if not temp_root or not os.path.isdir(temp_root):
+        return jsonify({"deleted": 0, "bytes": 0, "skipped": 0})
+    cutoff = time.time() - max_age_days * 86400
+    deleted = 0
+    freed = 0
+    skipped = 0
+    for root, _, files in os.walk(temp_root):
+        for name in files:
+            if not (name.endswith(".temp") or name.endswith(".bak")):
+                continue
+            path = os.path.join(root, name)
+            try:
+                stat = os.stat(path)
+                if stat.st_mtime >= cutoff:
+                    skipped += 1
+                    continue
+                os.remove(path)
+                deleted += 1
+                freed += stat.st_size
+            except OSError:
+                continue
+    return jsonify({"deleted": deleted, "bytes": freed, "skipped": skipped})
 
 
 @_flask_app.route("/api/config")
@@ -1073,19 +1126,23 @@ def api_package_download(package_id):
             items = [row for row in rows if not (only_pending and row.downloaded)]
             if not items:
                 return jsonify({"queued": 0, "total": 0})
-            chat_id = items[0].chat_id
-            message_ids = [row.message_id for row in items]
+            groups: dict = {}
+            for row in items:
+                groups.setdefault(row.chat_id, []).append(row.message_id)
+            total_items = len(items)
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"queued": 0, "error": str(exc)}), 503
     try:
-        queued = _run_on_app_loop(
-            _enqueue_package_items(chat_id, message_ids), timeout=30
-        )
+        queued = 0
+        for chat_id, message_ids in groups.items():
+            queued += _run_on_app_loop(
+                _enqueue_package_items(chat_id, message_ids), timeout=30
+            )
     except RuntimeError as exc:
         return jsonify({"queued": 0, "error": str(exc)}), 503
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"queued": 0, "error": str(exc)}), 502
-    return jsonify({"queued": queued, "total": len(message_ids)})
+    return jsonify({"queued": queued, "total": total_items})
 
 
 @_flask_app.route("/api/scan-state")

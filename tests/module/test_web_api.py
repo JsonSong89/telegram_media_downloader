@@ -122,11 +122,14 @@ class WebApiTestCase(unittest.TestCase):
                     status="failed",
                 )
             )
-        resp = self.client.get("/api/tasks?status=failed")
+        resp = self.client.get(
+            "/api/tasks?status=failed&task_type=download_message"
+        )
         self.assertEqual(resp.status_code, 200)
-        items = resp.get_json()["items"]
-        msg_items = [item for item in items if item["task_type"] == "download_message"]
-        self.assertEqual({item["message_id"] for item in msg_items}, {1, 2})
+        body = resp.get_json()
+        items = body["items"]
+        self.assertEqual(body["total"], 2)
+        self.assertEqual({item["message_id"] for item in items}, {1, 2})
         resp = self.client.post("/api/tasks/retry-failed", json={})
         self.assertEqual(resp.status_code, 400)
         resp = self.client.post(
@@ -148,6 +151,7 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(rows["1220-1"].status, "failed")
 
     def test_concurrency_update(self):
+        self.app.config_file = ""
         resp = self.client.post("/api/concurrency", json={"value": 3})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["value"], 3)
@@ -156,6 +160,36 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         resp = self.client.get("/api/concurrency")
         self.assertEqual(resp.get_json()["value"], 3)
+
+    def test_cleanup_temp_files(self):
+        import os
+        import time
+
+        with TemporaryDirectory() as tmpdir:
+            old_temp = Path(tmpdir) / "old.temp"
+            old_bak = Path(tmpdir) / "old.bak"
+            fresh_temp = Path(tmpdir) / "fresh.temp"
+            other = Path(tmpdir) / "keep.mp4"
+            for path in (old_temp, old_bak, fresh_temp, other):
+                path.write_bytes(b"12345")
+            old_time = time.time() - 3 * 86400
+            os.utime(old_temp, (old_time, old_time))
+            os.utime(old_bak, (old_time, old_time))
+            self.app.temp_save_path = tmpdir
+            resp = self.client.post(
+                "/api/maintenance/cleanup-temp", json={"max_age_days": 1}
+            )
+            self.assertEqual(resp.status_code, 200)
+            data = resp.get_json()
+            self.assertEqual(data["deleted"], 2)
+            self.assertFalse(old_temp.exists())
+            self.assertFalse(old_bak.exists())
+            self.assertTrue(fresh_temp.exists())
+            self.assertTrue(other.exists())
+            resp = self.client.post(
+                "/api/maintenance/cleanup-temp", json={"max_age_days": 0}
+            )
+            self.assertEqual(resp.status_code, 400)
 
     def test_config_sanitized(self):
         self.app.api_hash = "secret-hash"

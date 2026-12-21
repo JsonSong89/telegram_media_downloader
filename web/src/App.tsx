@@ -198,6 +198,7 @@ export default function App() {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [failedTasks, setFailedTasks] = useState<TaskItem[]>([]);
+  const [failedTotal, setFailedTotal] = useState(0);
   const [selectedFailedKeys, setSelectedFailedKeys] = useState<string[]>([]);
   const [failedLoading, setFailedLoading] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -282,11 +283,12 @@ export default function App() {
   const loadFailedTasks = useCallback(async () => {
     setFailedLoading(true);
     try {
-      const res = await apiGet<{ items: TaskItem[] }>(
-        "/api/tasks?status=failed&limit=500",
+      const res = await apiGet<{ items: TaskItem[]; total?: number }>(
+        "/api/tasks?status=failed&task_type=download_message&limit=500",
       );
       const items = res.items.filter((t) => t.task_type === "download_message");
       setFailedTasks(items);
+      setFailedTotal(res.total ?? items.length);
       setSelectedFailedKeys((prev) =>
         prev.filter((key) => items.some((t) => t.task_key === key)),
       );
@@ -323,6 +325,28 @@ export default function App() {
       );
       setSelectedFailedKeys([]);
       await Promise.all([loadFailedTasks(), refreshTasks(), refreshLive()]);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const cleanupTempFiles = async () => {
+    setNotice("");
+    setError("");
+    try {
+      const res = await apiPost<{
+        deleted: number;
+        bytes: number;
+        skipped: number;
+        error?: string;
+      }>("/api/maintenance/cleanup-temp", { max_age_days: 1 });
+      if (res.error) {
+        setError(res.error);
+      } else {
+        setNotice(
+          `已清理 ${res.deleted} 个过期临时文件，释放 ${formatBytes(res.bytes)}（跳过 ${res.skipped} 个近期文件）`,
+        );
+      }
     } catch (e) {
       setError(String(e));
     }
@@ -996,15 +1020,24 @@ export default function App() {
               <button
                 className="btn danger"
                 onClick={() => retryFailedTasks(true)}
-                disabled={failedTasks.length === 0}
+                disabled={failedTotal === 0}
               >
-                恢复全部失败 ({failedTasks.length})
+                恢复全部失败 ({failedTotal})
+              </button>
+              <button className="btn" onClick={cleanupTempFiles}>
+                清理过期临时文件
               </button>
               <span className="topbar-spacer" />
               <span className="muted">
                 恢复后优先断点续传；校验异常自动从头重下
               </span>
             </div>
+            {failedTotal > failedTasks.length && (
+              <div className="muted">
+                共 {failedTotal} 条失败任务，仅显示前 {failedTasks.length} 条；
+                “恢复全部失败”会处理全部失败任务
+              </div>
+            )}
             {failedTasks.length > 0 && (
               <div className="table-wrap">
                 <table>

@@ -77,6 +77,12 @@ class ListenForwardEventTestCase(unittest.TestCase):
 
 
 class DownloadFinishCheckTestCase(unittest.TestCase):
+    def test_zero_media_size_accepted(self):
+        from media_downloader import _check_download_finish  # pylint: disable=import-outside-toplevel
+
+        with mock.patch("media_downloader.os.path.getsize", return_value=5):
+            _check_download_finish(0, "/tmp/f.mp4", "f.mp4")
+
     def test_size_mismatch_backup(self):
         from media_downloader import _check_download_finish  # pylint: disable=import-outside-toplevel
 

@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from module.models import Task, utcnow
@@ -158,8 +158,18 @@ def requeue_failed_message_jobs(
     return requeued
 
 
+def get_task_status(session: Session, task_key: str) -> Optional[str]:
+    """Return persisted task status for a task_key."""
+    session.flush()
+    return session.scalars(
+        select(Task.status).where(Task.task_key == task_key)
+    ).first()
+
+
 def claim_pending_message_jobs(
-    session: Session, limit: int = 1
+    session: Session,
+    limit: int = 1,
+    exclude_keys: Optional[List[str]] = None,
 ) -> List[Task]:
     """Claim pending download_message jobs (MySQL: FOR UPDATE SKIP LOCKED)."""
     stmt = (
@@ -171,6 +181,10 @@ def claim_pending_message_jobs(
         .order_by(Task.created_at.asc(), Task.id.asc())
         .limit(limit)
     )
+    if exclude_keys:
+        stmt = stmt.where(
+            or_(Task.task_key.is_(None), Task.task_key.notin_(exclude_keys))
+        )
     dialect = session.bind.dialect.name if session.bind is not None else ""
     if dialect == "mysql":
         stmt = stmt.with_for_update(skip_locked=True)

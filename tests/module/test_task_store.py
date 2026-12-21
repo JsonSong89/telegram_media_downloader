@@ -86,6 +86,30 @@ class TaskStoreTestCase(unittest.TestCase):
             jobs = claim_pending_message_jobs(session, limit=10)
             self.assertEqual([job.task_key for job in jobs], ["1220-1:11"])
 
+    def test_claim_pending_exclude_keys(self):
+        with self.database.session() as session:
+            upsert_task(
+                session,
+                task_key="msg:1:10",
+                task_type="download_message",
+                chat_id=1,
+                status="pending",
+                payload={"message_id": 10, "chat_id": 1},
+            )
+            upsert_task(
+                session,
+                task_key="msg:1:11",
+                task_type="download_message",
+                chat_id=1,
+                status="pending",
+                payload={"message_id": 11, "chat_id": 1},
+            )
+        with self.database.session() as session:
+            jobs = claim_pending_message_jobs(
+                session, limit=1, exclude_keys=["msg:1:10"]
+            )
+        self.assertEqual([job.task_key for job in jobs], ["msg:1:11"])
+
     def test_requeue_failed_message_jobs(self):
         with self.database.session() as session:
             upsert_task(
