@@ -976,6 +976,72 @@ class MediaDownloaderTestCase(unittest.TestCase):
             with open(result_path, "rb") as fh:
                 self.assertEqual(fh.read(), data)
 
+    def test_download_media_downgrades_invalid_partial(self):
+        rest_app(MOCK_CONF)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.save_path = tmpdir
+            app.temp_save_path = os.path.join(tmpdir, "temp")
+            node = TaskNode(chat_id=-123)
+            message = MockMessage(
+                id=502,
+                media=True,
+                video=MockVideo(
+                    file_name="downgrade.mp4",
+                    mime_type="video/mp4",
+                    file_size=12,
+                ),
+            )
+            data = b"abcdefghijkl"
+            _, temp_file_name, _ = self.loop.run_until_complete(
+                _get_media_meta(-123, message, message.video, "video")
+            )
+            part_path = media_downloader._partial_path(temp_file_name)
+            os.makedirs(os.path.dirname(part_path), exist_ok=True)
+            with open(part_path, "wb") as fh:
+                fh.write(data[:4])
+
+            class DowngradeClient:
+                def __init__(self):
+                    self.offsets = []
+
+                async def get_file(
+                    self, file_id, file_size, limit=0, offset=0, **kwargs
+                ):
+                    self.offsets.append(offset)
+                    if len(self.offsets) == 1:
+                        yield data[4:8]
+                        return
+                    start = offset * media_downloader.CHUNK_SIZE
+                    for idx in range(
+                        start, len(data), media_downloader.CHUNK_SIZE
+                    ):
+                        yield data[idx : idx + media_downloader.CHUNK_SIZE]
+
+            async def noop_progress(*args, **kwargs):
+                return None
+
+            client = DowngradeClient()
+            with mock.patch.object(
+                media_downloader, "CHUNK_SIZE", new=4
+            ), mock.patch.object(
+                media_downloader.FileId,
+                "decode",
+                side_effect=lambda fid: mock.MagicMock(file_id=fid),
+            ), mock.patch(
+                "media_downloader.update_download_status",
+                new=noop_progress,
+            ):
+                status, result_path = self.loop.run_until_complete(
+                    download_media(
+                        client, message, ["video"], {"video": ["all"]}, node
+                    )
+                )
+            self.assertEqual(status, DownloadStatus.SuccessDownload)
+            self.assertEqual(client.offsets, [1, 0])
+            self.assertTrue(result_path and result_path.endswith("502 - downgrade.mp4"))
+            with open(result_path, "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
     def test_download_media_refreshes_reference_and_resumes(self):
         rest_app(MOCK_CONF)
         with tempfile.TemporaryDirectory() as tmpdir:

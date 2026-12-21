@@ -72,7 +72,8 @@
 ## 5.1 已落地 JSON API（后端）
 
 - `GET /api/status`：下载状态/速度、throttle 冷却与限速状态、`tasks` 状态计数、当前并发
-- `GET /api/tasks`：`tasks` 分页查询（status/chat_id/limit/offset）
+- `GET /api/tasks`：`tasks` 分页查询（status/chat_id/limit/offset），返回 `message_id`（从 payload/task_key 解析）
+- `POST /api/tasks/retry-failed`：把选中的（`task_keys`）或全部（`all: true`）`failed` 消息下载任务重置为 `pending` 并清空 `error`/`finished_at`，由 `pending_queue_loop` 自动重新入队；不处理非 `download_message` 任务
 - `GET /api/history`：`download_history` 查询（status/chat_id/limit）
 - `DELETE /api/fingerprints/<file_unique_id>`：移除去重指纹
 - `GET/POST /api/concurrency`：读取/调整并发（1–6，调用 `app.set_concurrency` 动态增删 worker）
@@ -107,7 +108,7 @@
 - 顶栏：运行/暂停状态、总速度、活跃下载数、并发数下拉（实时调 `/api/concurrency`）、暂停/继续按钮
 - 概览：状态卡片、冷却/静默限速横幅、任务状态计数、当前下载（进度条/速度/状态）
 - 下载：按状态筛选（全部/下载中/失败/已跳过/成功），显示进度、速度、状态
-- 任务：`/api/tasks` 分页查询，支持状态/频道过滤
+- 任务：`/api/tasks` 分页查询，支持状态/频道过滤；新增失败任务管理区：一键查出 `failed` 消息任务、多选/全选、恢复选中、恢复全部失败（显示频道/消息 ID/错误/更新时间）
 - 历史：`/api/history` 查询，支持状态/频道过滤与移除去重指纹
 - 资源包：触发频道扫描（支持消息 ID / 日期范围过滤）、资源包列表/条目查看
   （keyset 翻页、ID 升降序切换、文件名搜索、消息日期、查看全量 JSON 详情、单条/全部加入下载）、
@@ -148,6 +149,9 @@
   扫描支持消息 ID 与日期范围过滤。
 - 2026-12-20：资源包条目新增媒体类型筛选：可按类型只看（视频/图片/文档/压缩包等），
   也可勾选隐藏图片、压缩包、音频、动画、文档；分页游标随筛选条件重置。
+- 2026-12-21：任务页新增失败任务批量恢复：`POST /api/tasks/retry-failed`，支持勾选/全部恢复，重置为 pending 由队列自动重跑。
+  恢复后默认断点续传；下载完成/续传校验发现大小不符时自动丢弃断点从头重下一次（仍失败才标记 failed）。
+  同时修复目标文件存在但大小不符时误判“已下载跳过”的问题。
 - 2026-12-18：资源包条目新增 `message_date`（迁移 0003，旧条目首次查看时从 Telegram 回填）、
   条目详情 JSON 与加入下载能力。
 - 2026-12-18：下载列表增加状态字段（`module/download_stat.py` 记录 downloading/success/failed/skipped，

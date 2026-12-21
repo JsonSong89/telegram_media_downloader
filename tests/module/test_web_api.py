@@ -92,6 +92,61 @@ class WebApiTestCase(unittest.TestCase):
         resp = self.client.delete("/api/fingerprints/uid-1")
         self.assertEqual(resp.status_code, 404)
 
+    def test_retry_failed_tasks(self):
+        with self.database.session() as session:
+            session.add(
+                Task(
+                    task_key="msg:123:1",
+                    task_type="download_message",
+                    chat_id=123,
+                    status="failed",
+                    payload={"message_id": 1, "chat_id": 123},
+                    error="timeout",
+                )
+            )
+            session.add(
+                Task(
+                    task_key="msg:123:2",
+                    task_type="download_message",
+                    chat_id=123,
+                    status="failed",
+                    payload={"message_id": 2, "chat_id": 123},
+                    error="timeout",
+                )
+            )
+            session.add(
+                Task(
+                    task_key="1220-1",
+                    task_type="forward",
+                    chat_id=123,
+                    status="failed",
+                )
+            )
+        resp = self.client.get("/api/tasks?status=failed")
+        self.assertEqual(resp.status_code, 200)
+        items = resp.get_json()["items"]
+        msg_items = [item for item in items if item["task_type"] == "download_message"]
+        self.assertEqual({item["message_id"] for item in msg_items}, {1, 2})
+        resp = self.client.post("/api/tasks/retry-failed", json={})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post(
+            "/api/tasks/retry-failed", json={"task_keys": ["msg:123:1"]}
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["requeued"], 1)
+        resp = self.client.post("/api/tasks/retry-failed", json={"all": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["requeued"], 1)
+        with self.database.session() as session:
+            rows = {
+                row.task_key: row
+                for row in session.query(Task).all()
+            }
+        self.assertEqual(rows["msg:123:1"].status, "pending")
+        self.assertEqual(rows["msg:123:2"].status, "pending")
+        self.assertIsNone(rows["msg:123:1"].error)
+        self.assertEqual(rows["1220-1"].status, "failed")
+
     def test_concurrency_update(self):
         resp = self.client.post("/api/concurrency", json={"value": 3})
         self.assertEqual(resp.status_code, 200)

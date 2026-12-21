@@ -44,6 +44,7 @@ type TaskItem = {
   task_type: string;
   chat_id: number;
   status: string;
+  message_id: number | null;
   total_count: number | null;
   success_count: number | null;
   failed_count: number | null;
@@ -196,6 +197,9 @@ export default function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [failedTasks, setFailedTasks] = useState<TaskItem[]>([]);
+  const [selectedFailedKeys, setSelectedFailedKeys] = useState<string[]>([]);
+  const [failedLoading, setFailedLoading] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [packages, setPackages] = useState<PackageItem[]>([]);
   const [packageItems, setPackageItems] = useState<PackageRow[]>([]);
@@ -275,6 +279,55 @@ export default function App() {
     }
   }, [taskStatusFilter, taskChatFilter]);
 
+  const loadFailedTasks = useCallback(async () => {
+    setFailedLoading(true);
+    try {
+      const res = await apiGet<{ items: TaskItem[] }>(
+        "/api/tasks?status=failed&limit=500",
+      );
+      const items = res.items.filter((t) => t.task_type === "download_message");
+      setFailedTasks(items);
+      setSelectedFailedKeys((prev) =>
+        prev.filter((key) => items.some((t) => t.task_key === key)),
+      );
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setFailedLoading(false);
+    }
+  }, []);
+
+  const retryFailedTasks = async (retryAll: boolean) => {
+    setNotice("");
+    setError("");
+    if (!retryAll && selectedFailedKeys.length === 0) {
+      setError("请先选择要恢复的失败任务");
+      return;
+    }
+    try {
+      const res = await apiPost<{
+        requeued: number;
+        task_keys?: string[];
+        error?: string;
+      }>(
+        "/api/tasks/retry-failed",
+        retryAll ? { all: true } : { task_keys: selectedFailedKeys },
+      );
+      if (res.error) {
+        setError(res.error);
+        return;
+      }
+      setNotice(
+        `已重新排队 ${res.requeued} 个失败任务；恢复后优先断点续传，校验异常会自动从头重下`,
+      );
+      setSelectedFailedKeys([]);
+      await Promise.all([loadFailedTasks(), refreshTasks(), refreshLive()]);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const refreshHistory = useCallback(async () => {
     const params = new URLSearchParams({ limit: "100" });
     if (historyStatusFilter) params.set("status", historyStatusFilter);
@@ -327,6 +380,10 @@ export default function App() {
     if (tab === "keywords") refreshRules();
     if (tab === "config") refreshConfig();
   }, [tab, refreshTasks, refreshHistory, refreshPackages, refreshRules, refreshConfig]);
+
+  useEffect(() => {
+    if (tab === "tasks") loadFailedTasks();
+  }, [tab, loadFailedTasks]);
 
   const updateConcurrency = async (value: number) => {
     setConcurrency(value);
@@ -921,6 +978,100 @@ export default function App() {
         {tab === "tasks" && (
           <section className="panel">
             <h2>持久化任务</h2>
+            <div className="toolbar">
+              <button
+                className="btn"
+                onClick={loadFailedTasks}
+                disabled={failedLoading}
+              >
+                {failedLoading ? "查询中..." : "查出失败任务"}
+              </button>
+              <button
+                className="btn primary"
+                onClick={() => retryFailedTasks(false)}
+                disabled={selectedFailedKeys.length === 0}
+              >
+                恢复选中 ({selectedFailedKeys.length})
+              </button>
+              <button
+                className="btn danger"
+                onClick={() => retryFailedTasks(true)}
+                disabled={failedTasks.length === 0}
+              >
+                恢复全部失败 ({failedTasks.length})
+              </button>
+              <span className="topbar-spacer" />
+              <span className="muted">
+                恢复后优先断点续传；校验异常自动从头重下
+              </span>
+            </div>
+            {failedTasks.length > 0 && (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style={{ width: 32 }}>
+                        <input
+                          type="checkbox"
+                          checked={
+                            failedTasks.length > 0 &&
+                            selectedFailedKeys.length === failedTasks.length
+                          }
+                          onChange={() =>
+                            setSelectedFailedKeys(
+                              selectedFailedKeys.length === failedTasks.length
+                                ? []
+                                : failedTasks
+                                    .map((t) => t.task_key)
+                                    .filter((k): k is string => Boolean(k)),
+                            )
+                          }
+                        />
+                      </th>
+                      <th>任务键</th>
+                      <th>频道</th>
+                      <th>消息 ID</th>
+                      <th>错误</th>
+                      <th>更新时间</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {failedTasks.map((t) => {
+                      const key = t.task_key ?? "";
+                      return (
+                        <tr key={t.id}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              checked={selectedFailedKeys.includes(key)}
+                              disabled={!key}
+                              onChange={() =>
+                                setSelectedFailedKeys((prev) =>
+                                  prev.includes(key)
+                                    ? prev.filter((item) => item !== key)
+                                    : [...prev, key],
+                                )
+                              }
+                            />
+                          </td>
+                          <td>{t.task_key ?? "-"}</td>
+                          <td>{t.chat_id}</td>
+                          <td>{t.message_id ?? "-"}</td>
+                          <td className="filename" title={t.error ?? ""}>
+                            {t.error ?? "-"}
+                          </td>
+                          <td>{formatTime(t.updated_at)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {failedTasks.length === 0 && (
+              <div className="empty">暂无失败任务</div>
+            )}
+            <h3>全部任务</h3>
             <div className="toolbar">
               <select
                 className="select"

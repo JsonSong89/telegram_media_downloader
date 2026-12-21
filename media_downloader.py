@@ -83,6 +83,10 @@ logging.getLogger("pyrogram.client").addFilter(LogFilter())
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
 
+class _PartialMediaInvalidError(OSError):
+    """Raised when downloaded/resumed media fails size verification."""
+
+
 def _check_download_finish(media_size: int, download_path: str, ui_file_name: str):
     """Check download task if finish
 
@@ -114,7 +118,9 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
         except OSError:
             if os.path.exists(download_path):
                 os.remove(download_path)
-        raise pyrogram.errors.exceptions.bad_request_400.BadRequest()
+        raise _PartialMediaInvalidError(
+            f"size mismatch: {download_size}/{media_size}"
+        )
 
 
 def _move_to_download_path(temp_download_path: str, download_path: str):
@@ -206,7 +212,9 @@ async def _stream_media_to_temp(
             )
 
     if media_size and written != media_size:
-        raise OSError(f"incomplete download: {written}/{media_size}")
+        raise _PartialMediaInvalidError(
+            f"incomplete download: {written}/{media_size}"
+        )
     return part_path
 
 
@@ -815,13 +823,18 @@ async def download_media(
             if _can_download(_type, file_formats, file_format):
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
-                    if file_size or file_size == media_size:
+                    if file_size and (not media_size or file_size == media_size):
                         logger.info(
                             f"id={message.id} {ui_file_name} "
                             f"{_t('already download,download skipped')}.\n"
                         )
 
                         return DownloadStatus.SkipDownload, None
+                    if media_size and file_size != media_size:
+                        logger.warning(
+                            f"id={message.id} {ui_file_name} size mismatch "
+                            f"({file_size}/{media_size}), redownloading."
+                        )
             else:
                 return DownloadStatus.SkipDownload, None
 
@@ -840,10 +853,12 @@ async def download_media(
     message_id = message.id
     attempt = 0
     file_ref_retries = 0
+    downgraded_restart = False
     while attempt < 3:
         attempt += 1
         retry_index = attempt - 1
         existing_before = _partial_size(temp_file_name)
+        resumed_this_attempt = existing_before > 0
         try:
             if hasattr(client, "get_file"):
                 part_path = await _stream_media_to_temp(
@@ -918,6 +933,30 @@ async def download_media(
                 f"{_t('file reference expired, refetching')}..."
             )
             attempt -= 1
+        except _PartialMediaInvalidError as invalid_err:
+            if resumed_this_attempt and not downgraded_restart:
+                downgraded_restart = True
+                part_path = _partial_path(temp_file_name)
+                try:
+                    if os.path.exists(part_path):
+                        os.remove(part_path)
+                except OSError as remove_err:
+                    logger.warning(
+                        f"Message[{message.id}]: failed to remove partial file: "
+                        f"{remove_err}"
+                    )
+                logger.warning(
+                    f"Message[{message.id}] resumed partial file invalid "
+                    f"({invalid_err}), restarting from scratch."
+                )
+                attempt -= 1
+                continue
+            logger.error(
+                f"Message[{message.id}]: download size verification failed: "
+                f"{invalid_err}",
+                exc_info=True,
+            )
+            break
         except pyrogram.errors.exceptions.bad_request_400.BadRequest as bad_err:
             logger.error(
                 f"Message[{message.id}]: BadRequest: {bad_err}",

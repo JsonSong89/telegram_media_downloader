@@ -7,8 +7,10 @@ from tempfile import TemporaryDirectory
 
 from module.app import TaskNode, TaskType
 from module.database import MysqlConfig, init_database, reset_database
+from module.models import Task
 from module.task_store import (
     claim_pending_message_jobs,
+    requeue_failed_message_jobs,
     next_task_key,
     payload_to_task_node,
     reset_interrupted_tasks,
@@ -83,6 +85,61 @@ class TaskStoreTestCase(unittest.TestCase):
             # the other pending job remains for the next poll
             jobs = claim_pending_message_jobs(session, limit=10)
             self.assertEqual([job.task_key for job in jobs], ["1220-1:11"])
+
+    def test_requeue_failed_message_jobs(self):
+        with self.database.session() as session:
+            upsert_task(
+                session,
+                task_key="msg:1:10",
+                task_type="download_message",
+                chat_id=1,
+                status="failed",
+                payload={"message_id": 10, "chat_id": 1},
+                error="boom",
+            )
+            upsert_task(
+                session,
+                task_key="msg:1:11",
+                task_type="download_message",
+                chat_id=1,
+                status="failed",
+                payload={"message_id": 11, "chat_id": 1},
+                error="boom2",
+            )
+            upsert_task(
+                session,
+                task_key="msg:1:12",
+                task_type="download_message",
+                chat_id=1,
+                status="success",
+            )
+            upsert_task(
+                session,
+                task_key="1220-1",
+                task_type="forward",
+                chat_id=1,
+                status="failed",
+            )
+        with self.database.session() as session:
+            self.assertEqual(requeue_failed_message_jobs(session, []), [])
+        with self.database.session() as session:
+            keys = requeue_failed_message_jobs(session, ["msg:1:10"])
+        self.assertEqual(keys, ["msg:1:10"])
+        with self.database.session() as session:
+            row = session.query(Task).filter_by(task_key="msg:1:10").one()
+            self.assertEqual(row.status, "pending")
+            self.assertIsNone(row.error)
+            self.assertIsNone(row.finished_at)
+            other = session.query(Task).filter_by(task_key="msg:1:11").one()
+            self.assertEqual(other.status, "failed")
+        with self.database.session() as session:
+            keys = requeue_failed_message_jobs(session, None)
+        self.assertEqual(keys, ["msg:1:11"])
+        with self.database.session() as session:
+            forward = session.query(Task).filter_by(task_key="1220-1").one()
+            self.assertEqual(forward.status, "failed")
+            success = session.query(Task).filter_by(task_key="msg:1:12").one()
+            self.assertEqual(success.status, "success")
 
     def test_task_node_payload_roundtrip(self):
         node = TaskNode(

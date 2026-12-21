@@ -50,6 +50,7 @@ from module.repository import (
     update_package_item_dates,
 )
 from module.scanner import scan_chat_package
+from module.task_store import requeue_failed_message_jobs
 from module.throttle import throttle
 from module.download_stat import (
     DownloadState,
@@ -405,6 +406,7 @@ def api_tasks():
                     "task_type": row.task_type,
                     "chat_id": row.chat_id,
                     "status": row.status,
+                    "message_id": _task_message_id(row),
                     "total_count": row.total_count,
                     "success_count": row.success_count,
                     "failed_count": row.failed_count,
@@ -425,6 +427,28 @@ def api_tasks():
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"items": [], "error": str(exc)}), 503
     return jsonify({"items": items})
+
+
+@_flask_app.route("/api/tasks/retry-failed", methods=["POST"])
+@login_required
+def api_retry_failed_tasks():
+    """Requeue selected or all failed message download tasks."""
+    data = request.get_json(silent=True) or {}
+    retry_all = bool(data.get("all", False))
+    raw_keys = data.get("task_keys")
+    if not retry_all:
+        if not isinstance(raw_keys, list) or not raw_keys:
+            return jsonify({"requeued": 0, "error": "task_keys is required"}), 400
+        task_keys = [str(key) for key in raw_keys]
+    else:
+        task_keys = None
+    try:
+        database = get_database()
+        with database.session() as session:
+            requeued = requeue_failed_message_jobs(session, task_keys)
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"requeued": 0, "error": str(exc)}), 503
+    return jsonify({"requeued": len(requeued), "task_keys": requeued})
 
 
 @_flask_app.route("/api/history")
@@ -655,6 +679,24 @@ def api_packages():
 def _iso(value):
     """Serialize datetime to ISO string."""
     return value.isoformat() if value else None
+
+
+def _task_message_id(row: Task) -> Optional[int]:
+    """Extract message id from task payload or task_key."""
+    if row.task_type != "download_message":
+        return None
+    payload = row.payload if isinstance(row.payload, dict) else {}
+    message_id = payload.get("message_id")
+    if message_id is not None:
+        try:
+            return int(message_id)
+        except (TypeError, ValueError):
+            pass
+    key = row.task_key or ""
+    _, _, tail = key.rpartition(":")
+    if tail.isdigit():
+        return int(tail)
+    return None
 
 
 def _serialize_package_item(row) -> dict:
