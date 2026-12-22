@@ -8,7 +8,9 @@ setup(
     author="tangyoha",
     author_email="tangyoha@outlook.com",
     description="A simple script to download media from telegram",
-    url="https://github.com/tangyoha/telegram_media_downloader",
+    license="MIT AND LicenseRef-MITNC-1.0",
+    license_files=("LICENSE", "LICENSE-MITNC"),
+    url="https://github.com/JsonSong89/telegram_media_downloader",
     download_url="https://github.com/tangyoha/telegram_media_downloader/releases/latest",
     py_modules=["media_downloader"],
     classifiers=[
@@ -18,7 +20,6 @@ setup(
         "Intended Audience :: Developers",
         "Intended Audience :: End Users/Desktop",
         "Intended Audience :: Science/Research",
-        "License :: OSI Approved :: MIT License",
         "Natural Language :: English",
         "Programming Language :: Python",
         "Programming Language :: Python :: 3",

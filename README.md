@@ -6,6 +6,7 @@
 <a href="https://github.com/tangyoha/telegram_media_downloader/actions"><img alt="Unittest" src="https://github.com/tangyoha/telegram_media_downloader/workflows/Unittest/badge.svg"></a>
 <a href="https://codecov.io/gh/tangyoha/telegram_media_downloader"><img alt="Coverage Status" src="https://codecov.io/gh/tangyoha/telegram_media_downloader/branch/master/graph/badge.svg"></a>
 <a href="https://github.com/tangyoha/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://black.readthedocs.io/en/stable/_static/license.svg"></a>
+<a href="./LICENSE-MITNC"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
 <a href="https://github.com/python/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a>
 <a href="https://github.com/tangyoha/telegram_media_downloader/releases">
 <img alt="Code style: black" src="https://img.shields.io/github/v/release/tangyoha/telegram_media_downloader?display_name=tag"></a>
@@ -302,6 +303,11 @@ Help us keep Telegram Media Downloader open and inclusive. Please read and follo
 
 [PayPal](https://paypal.me/tangyoha?country.x=C2&locale.x=zh_XC)
 
+
+## License
+
+- Upstream code (Dineshkarthik R / tangyoha) is licensed under the MIT License — see [LICENSE](LICENSE).
+- Modifications in this fork are licensed under MITNC-1.0 (MIT + NO CLAUDE) — see [LICENSE-MITNC](LICENSE-MITNC).
 
 ## Star History
 
