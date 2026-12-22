@@ -4,6 +4,7 @@ import asyncio
 import os
 import time
 from asyncio import Lock
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,8 +15,9 @@ from loguru import logger
 from ruamel import yaml
 
 from module.cloud_drive import CloudDrive, CloudDriveConfig
-from module.database import MysqlConfig
+from module.database import DatabaseError, MysqlConfig, get_database
 from module.filter import Filter
+from module.repository import load_chat_progress, save_chat_progress
 from module.language import Language, set_language
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
@@ -134,7 +136,7 @@ class TaskNode:
         end_offset_id: int = 0,
         bot=None,
         task_type: TaskType = TaskType.Download,
-        task_id: int = 0,
+        task_id: Union[int, str] = "",
         topic_id: int = 0,
     ):
         self.chat_id = chat_id
@@ -176,6 +178,13 @@ class TaskNode:
         self.topic_id = topic_id
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
+        self.flood_wait: bool = False
+        self.flood_wait_ids: set = set()
+        self.last_forward_message_id: int = 0
+        self.last_error: Optional[str] = None
+        self.last_skip_reason: Optional[str] = None
+        self.last_errors: dict = {}
+        self.last_skip_reasons: dict = {}
 
     def skip_msg_id(self, msg_id: int):
         """Skip if message id out of range"""
@@ -301,7 +310,7 @@ class ChatDownloadConfig:
         self.ids_to_retry_dict: dict = {}
 
         # need storage
-        self.download_filter: str = None
+        self.download_filter: Optional[str] = None
         self.ids_to_retry: list = []
         self.last_read_message_id = 0
         self.total_task: int = 0
@@ -380,6 +389,7 @@ class Application:
         self.api_hash: str = ""
         self.bot_token: str = ""
         self._chat_id: str = ""
+        self.self_user_id: Optional[int] = None
         self.media_types: List[str] = []
         self.file_formats: dict = {}
         self.proxy: dict = {}
@@ -419,6 +429,10 @@ class Application:
         )
         self.group_add_advertisement: dict = {}
         self.mysql_config: Optional[MysqlConfig] = None
+        self.enable_global_dedup: bool = False
+        self.set_concurrency: Optional[Callable] = None
+        self.enqueue_download_messages: Optional[Callable] = None
+        self.client = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
         self.loop = asyncio.new_event_loop()
@@ -533,6 +547,10 @@ class Application:
         )
 
         self.mysql_config = MysqlConfig.from_config(_config)
+
+        self.enable_global_dedup = get_config(
+            _config, "enable_global_dedup", self.enable_global_dedup, bool
+        )
 
         self.allowed_user_ids = get_config(
             _config,
@@ -836,6 +854,8 @@ class Application:
             self.app_data["chat"] = [
                 {"chat_id": i} for i in range(0, len(self.config["chat"]))
             ]
+        if "chat" not in self.app_data:
+            self.app_data["chat"] = []
         idx = 0
         # pylint: disable = R1733
         for key, value in self.chat_download_config.items():
@@ -893,13 +913,75 @@ class Application:
         self.config["replace_advertisement_list"] = self.replace_advertisement_list
         self.config["group_add_advertisement"] = self.group_add_advertisement
 
-        if immediate:
-            with open(self.config_file, "w", encoding="utf-8") as yaml_file:
-                _yaml.dump(self.config, yaml_file)
+        database = None
+        try:
+            database = get_database()
+        except DatabaseError:
+            database = None
+
+        if database is not None:
+            with database.session() as session:
+                for key, value in self.chat_download_config.items():
+                    storage_chat_id = self.resolve_storage_chat_id(key)
+                    if not storage_chat_id:
+                        continue
+                    save_chat_progress(
+                        session,
+                        storage_chat_id,
+                        value.last_read_message_id,
+                        value.ids_to_retry,
+                    )
 
         if immediate:
+            config_to_dump = deepcopy(self.config)
+            for chat in config_to_dump.get("chat") or []:
+                if isinstance(chat, dict):
+                    chat.pop("last_read_message_id", None)
+                    chat.pop("ids_to_retry", None)
+            with open(self.config_file, "w", encoding="utf-8") as yaml_file:
+                _yaml.dump(config_to_dump, yaml_file)
+
+        # 数据库启用后动态状态只写 MySQL；未初始化数据库时保留旧 yaml 行为（测试/工具场景）
+        if immediate and database is None:
             with open(self.app_data_file, "w", encoding="utf-8") as yaml_file:
                 _yaml.dump(self.app_data, yaml_file)
+
+    def resolve_storage_chat_id(self, chat_id: Union[int, str]) -> int:
+        """Resolve a config chat_id (e.g. ``me``) to a numeric id for DB storage."""
+        if isinstance(chat_id, int):
+            return chat_id
+        text = str(chat_id).strip()
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        if text.lower() == "me" and self.self_user_id:
+            return int(self.self_user_id)
+        return 0
+
+    def load_state_from_database(self) -> bool:
+        """Load dynamic progress/retry state from MySQL (overrides yaml bootstrap)."""
+        try:
+            database = get_database()
+        except DatabaseError:
+            return False
+        with database.session() as session:
+            progress = load_chat_progress(session)
+        for stored_chat_id, state in progress.items():
+            chat_config = self.chat_download_config.get(stored_chat_id)
+            if chat_config is None:
+                for key, value in self.chat_download_config.items():
+                    if self.resolve_storage_chat_id(key) == stored_chat_id:
+                        chat_config = value
+                        break
+            if chat_config is None:
+                continue
+            chat_config.last_read_message_id = state["last_read_message_id"]
+            chat_config.ids_to_retry = list(state["ids_to_retry"])
+            chat_config.ids_to_retry_dict = {
+                item: True for item in chat_config.ids_to_retry
+            }
+        return True
 
     def set_language(self, language: Language):
         """Set Language"""

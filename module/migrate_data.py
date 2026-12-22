@@ -31,6 +31,7 @@ class MigrationStats:
 
 
 def _load_yaml_file(path: Optional[Path]) -> Dict[str, Any]:
+    """Load yaml file into a plain dict (empty when missing)."""
     if path is None or not path.exists():
         return {}
     with path.open(encoding="utf-8") as file_obj:

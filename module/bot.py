@@ -23,9 +23,17 @@ from module.app import (
     TaskType,
     UploadStatus,
 )
+from module.database import DatabaseError, get_database
 from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
+from module.notify import register_callback
+from module.task_store import (
+    next_task_key,
+    task_node_to_payload,
+    update_task_status,
+    upsert_task,
+)
 from module.pyrogram_extension import (
     check_user_permission,
     get_utf16_length,
@@ -69,20 +77,72 @@ class DownloadBot:
 
         self.download_filter: List[str] = []
         self.task_id: int = 0
+        self._task_day: str = ""
         self.reply_task = None
 
-    def gen_task_id(self) -> int:
-        """Gen task id"""
+    def gen_task_id(self) -> str:
+        """Gen daily task id in MMDD-N format (persisted in MySQL when available)."""
+        try:
+            database = get_database()
+        except DatabaseError:
+            database = None
+        if database is not None:
+            try:
+                with database.session() as session:
+                    key = next_task_key(session)
+                    upsert_task(
+                        session,
+                        task_key=key,
+                        task_type="bot_task",
+                        chat_id=0,
+                        status="pending",
+                    )
+                    return key
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(f"生成持久化任务 ID 失败，回退内存计数: {e}")
+        day = datetime.now().strftime("%m%d")
+        if day != self._task_day:
+            self._task_day = day
+            self.task_id = 0
         self.task_id += 1
-        return self.task_id
+        return f"{day}-{self.task_id}"
 
     def add_task_node(self, node: TaskNode):
         """Add task node"""
         self.task_node[node.task_id] = node
+        if not node.task_id:
+            return
+        try:
+            database = get_database()
+        except DatabaseError:
+            return
+        try:
+            with database.session() as session:
+                upsert_task(
+                    session,
+                    task_key=str(node.task_id),
+                    task_type=node.task_type.name.lower(),
+                    chat_id=_bot.app.resolve_storage_chat_id(node.chat_id),
+                    status="running",
+                    payload=task_node_to_payload(node),
+                )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"持久化任务失败: {e}")
 
-    def remove_task_node(self, task_id: int):
+    def remove_task_node(self, task_id: Union[int, str]):
         """Remove task node"""
-        self.task_node.pop(task_id)
+        self.task_node.pop(task_id, None)
+        if not task_id:
+            return
+        try:
+            database = get_database()
+        except DatabaseError:
+            return
+        try:
+            with database.session() as session:
+                update_task_status(session, str(task_id), "success")
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"更新任务状态失败: {e}")
 
     def stop_task(self, task_id: str):
         """Stop task"""
@@ -90,12 +150,14 @@ class DownloadBot:
             for value in self.task_node.values():
                 value.stop_transmission()
         else:
-            try:
-                task = self.task_node.get(int(task_id))
-                if task:
-                    task.stop_transmission()
-            except Exception:
-                return
+            task = self.task_node.get(task_id)
+            if task is None:
+                try:
+                    task = self.task_node.get(int(task_id))
+                except (TypeError, ValueError):
+                    task = None
+            if task:
+                task.stop_transmission()
 
     async def update_reply_message(self):
         """Update reply message"""
@@ -178,6 +240,15 @@ class DownloadBot:
                     "Add download filter, use the method to directly enter /add_filter to view"
                 ),
             ),
+            types.BotCommand("add_ad", _t("Add advertisement filter")),
+            types.BotCommand("remove_ad", _t("Remove advertisement filter")),
+            types.BotCommand(
+                "add_replace_ad", _t("Add replace advertisement filter")
+            ),
+            types.BotCommand(
+                "remove_replace_ad", _t("Remove replace advertisement filter")
+            ),
+            types.BotCommand("set_ad", _t("Set add advertisement")),
             types.BotCommand("set_language", _t("Set language")),
             types.BotCommand("stop", _t("Stop bot download or forward")),
         ]
@@ -186,6 +257,13 @@ class DownloadBot:
         self.client = client
         self.add_download_task = add_download_task
         self.download_chat_task = download_chat_task
+        try:
+            self.client.add_handler(
+                MessageHandler(listen_forward_event_handler)
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"注册 listen_forward 事件处理器失败: {e}")
+        register_callback(_tg_notify_callback)
 
         # load config
         if os.path.exists(self.config_path):
@@ -286,6 +364,41 @@ class DownloadBot:
             MessageHandler(
                 stop,
                 filters=pyrogram.filters.command(["stop"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                add_filter_advertisement_filter,
+                filters=pyrogram.filters.command(["add_ad"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                remove_filter_advertisement_filter,
+                filters=pyrogram.filters.command(["remove_ad"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                add_replace_advertisement_filter,
+                filters=pyrogram.filters.command(["add_replace_ad"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                remove_replace_advertisement_filter,
+                filters=pyrogram.filters.command(["remove_replace_ad"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                set_add_advertisement,
+                filters=pyrogram.filters.command(["set_ad"])
                 & pyrogram.filters.user(self.allowed_user_ids),
             )
         )
@@ -393,11 +506,11 @@ async def send_help_str(client: pyrogram.Client, chat_id):
         f"/forward_to_comments - {_t('Forward a specific media to a comment section')}\n"
         f"/set_language - {_t('Set language')}\n"
         f"/stop - {_t('Stop bot download or forward')}\n\n"
-        # f"/add_replace_ad - {_t('Add replace advertisement filter')}\n"
-        # f"/remove_replace_ad - {_t('Remove replace advertisement filter')}\n"
-        # f"/add_filter_ad - {_t('Add filter advertisement filter')}\n"
-        # f"/remove_filter_ad - {_t('Remove filter advertisement filter')}\n\n"
-        # f"/set_add_ad - {_t('Set add advertisement')}\n\n"
+        f"/add_replace_ad - {_t('Add replace advertisement filter')}\n"
+        f"/remove_replace_ad - {_t('Remove replace advertisement filter')}\n"
+        f"/add_ad - {_t('Add advertisement filter')}\n"
+        f"/remove_ad - {_t('Remove advertisement filter')}\n"
+        f"/set_ad - {_t('Set add advertisement')}\n\n"
         f"{_t('**Note**: 1 means the start of the entire chat')},"
         f"{_t('0 means the end of the entire chat')}\n"
         f"`[` `]` {_t('means optional, not required')}\n"
@@ -528,7 +641,9 @@ async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
     filter_str = replace_date_time(args[1])
     res, err = _bot.filter.check_filter(filter_str)
     if res:
-        _bot.app.down = args[1]
+        if filter_str not in _bot.download_filter:
+            _bot.download_filter.append(filter_str)
+        _bot.update_config()
         await client.send_message(
             message.from_user.id, f"{_t('Add download filter')} : {args[1]}"
         )
@@ -629,6 +744,37 @@ async def set_add_advertisement(
         return
 
 
+def compute_caption_span(caption: str, filter_str: str):
+    """Pure helper: locate filter_str in caption using UTF-16 entity offsets."""
+    raw_filter_str = pyrogram.parser.utils.add_surrogates(filter_str or "")
+    raw_caption_str = pyrogram.parser.utils.add_surrogates(caption or "")
+    idx = raw_caption_str.find(raw_filter_str)
+    return idx, idx + get_utf16_length(filter_str or "")
+
+
+def _entity_overlaps(cur_start: int, cur_end: int, start: int, end: int) -> bool:
+    """Whether entity span overlaps target [start, end)."""
+    return (
+        (cur_start >= start and cur_end <= end)
+        or (cur_start < start < cur_end)
+        or (cur_start < end < cur_end)
+    )
+
+
+def select_caption_entities(entities, start_offset: int, end_offset: int):
+    """Pure helper: select caption entities overlapping [start_offset, end_offset)."""
+    selected = []
+    for entity in entities or []:
+        cur_start_offset = entity.offset
+        cur_end_offset = entity.offset + entity.length
+        if _entity_overlaps(
+            cur_start_offset, cur_end_offset, start_offset, end_offset
+        ):
+            selected.append(entity)
+    selected.sort(key=lambda x: x.offset)
+    return selected
+
+
 class MessageProcessor:
     """Helper class for processing message captions and entities."""
 
@@ -646,28 +792,11 @@ class MessageProcessor:
     # pylint: disable = R0916
     def process_entities(self):
         """Process and filter message entities."""
-        for entity in self.raw_message.caption_entities:
-            cur_start_offset = entity.offset
-            cur_end_offset = entity.offset + entity.length
-
-            # Check if entity should be included
-            if (
-                (
-                    cur_start_offset >= self.start_offset
-                    and cur_end_offset <= self.end_offset
-                )
-                or (
-                    cur_start_offset < self.start_offset
-                    and cur_end_offset > self.start_offset
-                )
-                or (
-                    cur_start_offset < self.end_offset
-                    and cur_end_offset > self.end_offset
-                )
-            ):
-                self.filtered_entities.append(entity)
-
-        self.filtered_entities.sort(key=lambda x: x.offset)
+        self.filtered_entities = select_caption_entities(
+            self.raw_message.caption_entities,
+            self.start_offset,
+            self.end_offset,
+        )
 
     def get_total_span(self):
         """Calculate the total span for text extraction."""
@@ -682,10 +811,13 @@ class MessageProcessor:
 
     def extract_text(self, total_span):
         """Extract and process text with adjusted entity offsets."""
+        from copy import deepcopy  # pylint: disable=import-outside-toplevel
+
         text = self.raw_caption[total_span[0] : total_span[1]]
-        for entity in self.filtered_entities:
+        entities = deepcopy(self.filtered_entities)
+        for entity in entities:
             entity.offset -= total_span[0]
-        return pyrogram.parser.Parser.unparse(text, self.filtered_entities, True)
+        return pyrogram.parser.Parser.unparse(text, entities, True)
 
 
 async def proc_replace_advertisement(mesage_link: str, filter_str: str):
@@ -789,10 +921,12 @@ async def remove_replace_advertisement_filter(
             await client.send_message(
                 message.from_user.id, f"{_t('Remove filter')} : {filter_str}"
             )
+            _bot.app.update_config(True)
         else:
-            _bot.app.replace_advertisement_list.append(filter_str)
-            await client.send_message()
-        _bot.app.update_config(True)
+            await client.send_message(
+                message.from_user.id,
+                f"{_t('Filter')} : {filter_str} {_t('not exist')}",
+            )
     except Exception as e:
         await client.send_message(
             message.from_user.id, f"{_t('Add filter')} : {filter_str}\n{e}"
@@ -964,6 +1098,7 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
                 message.from_user.id, err, reply_to_message_id=message.id
             )
             return
+    entity = None
     try:
         chat_id, _, _ = await parse_link(_bot.client, url)
         if chat_id:
@@ -1293,6 +1428,7 @@ async def check_new_messages(
                 else:
                     await _bot.add_download_task(message, node)
                 last_message_id = message.id
+                node.last_forward_message_id = last_message_id
     except Exception as e:
         logger.exception(f"Error checking new messages in chat {chat_id}: {e}")
 
@@ -1304,24 +1440,57 @@ async def start_message_monitor():
     Starts monitoring all chats that need to be forwarded.
     Runs every 60 seconds to check for new messages.
     """
-    last_message_ids = {}  # 存储每个聊天的最后处理的消息ID
-
     while _bot.is_running:
         try:
             for chat_id, node in _bot.listen_forward_chat.items():
                 if not node.is_running:
                     continue
 
-                last_id = last_message_ids.get(chat_id, 0)
                 new_last_id = await check_new_messages(
-                    _bot.client, chat_id, node, last_id
+                    _bot.client, chat_id, node, node.last_forward_message_id
                 )
-                last_message_ids[chat_id] = new_last_id
+                node.last_forward_message_id = new_last_id
 
         except Exception as e:
             logger.exception(f"Error in message monitor: {e}")
 
         await asyncio.sleep(60)  # 每60秒检查一次
+
+
+async def listen_forward_event_handler(
+    client: pyrogram.Client, message: pyrogram.types.Message
+):
+    """Event-driven listen_forward: immediately process new messages."""
+    chat_id = message.chat.id if message.chat else None
+    node = _bot.listen_forward_chat.get(chat_id)
+    if not node or not node.is_running:
+        return
+    if node.last_forward_message_id == 0:
+        node.last_forward_message_id = message.id
+        return
+    if message.id <= node.last_forward_message_id:
+        return
+    node.last_forward_message_id = message.id
+    try:
+        if not node.has_protected_content:
+            await forward_normal_content(client, node, message)
+            await report_bot_status(client, node, immediate_reply=True)
+        else:
+            await _bot.add_download_task(message, node)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.exception(f"listen_forward 事件处理失败: {e}")
+
+
+def _tg_notify_callback(event: str, message: str):
+    """Forward throttle/limit notifications to Telegram admin."""
+    if _bot.bot is None or _bot.bot_info is None or _bot.app is None:
+        return
+    try:
+        _bot.app.loop.create_task(
+            _bot.bot.send_message(_bot.bot_info.id, f"[{event}] {message}")
+        )
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug(f"发送通知失败: {e}")
 
 
 async def set_listen_forward_msg(
@@ -1360,6 +1529,14 @@ async def set_listen_forward_msg(
         _bot.remove_task_node(_bot.listen_forward_chat[node.chat_id].task_id)
 
     node.is_running = True
+    try:
+        async for latest in get_chat_history_v2(  # type: ignore
+            _bot.client, node.chat_id, limit=1
+        ):
+            node.last_forward_message_id = latest.id
+            break
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug(f"初始化 listen_forward 游标失败: {e}")
     _bot.listen_forward_chat[node.chat_id] = node
 
     if not hasattr(_bot, "monitor_task") or _bot.monitor_task is None:

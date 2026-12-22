@@ -8,13 +8,36 @@ from typing import List, Optional, Tuple, Union
 
 import pyrogram
 from loguru import logger
+from pyrogram.file_id import FileId
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
-from module.database import DatabaseError, init_database
-from module.download_stat import update_download_status
+from module.database import DatabaseError, get_database, init_database
+from module.repository import (
+    add_fingerprint,
+    has_fingerprint,
+    mark_package_items_downloaded,
+    record_download_history,
+)
+from module.notify import notify
+from module.throttle import throttle
+from module.task_store import (
+    claim_pending_message_jobs,
+    get_task_status,
+    payload_to_task_node,
+    reset_interrupted_tasks,
+    task_node_to_payload,
+    update_task_status,
+    upsert_task,
+)
+from module.download_stat import (
+    DownloadState,
+    get_download_state,
+    set_download_result_status,
+    update_download_status,
+)
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.pyrogram_extension import (
@@ -48,11 +71,28 @@ app = Application(CONFIG_NAME, DATA_FILE_NAME, APPLICATION_NAME)
 
 queue: asyncio.Queue = asyncio.Queue()
 RETRY_TIME_OUT = 3
+RETRY_BACKOFF_BASE = 10
+CHUNK_SIZE = 1024 * 1024
+MAX_FILE_REF_RETRIES = 3
+QUEUE_RETRY_MAX = 5
+QUEUE_RETRY_BASE = 2
+_QUEUE_RETRY_STATE: dict = {}
+_processing_count = 0
+_direct_queued_keys: set = set()
+_FILE_REFERENCE_ERRORS = (
+    pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired,
+    pyrogram.errors.exceptions.bad_request_400.FileReferenceInvalid,
+    pyrogram.errors.exceptions.bad_request_400.FileReferenceEmpty,
+)
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
 
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
+
+
+class _PartialMediaInvalidError(OSError):
+    """Raised when downloaded/resumed media fails size verification."""
 
 
 def _check_download_finish(media_size: int, download_path: str, ui_file_name: str):
@@ -69,7 +109,7 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
 
     """
     download_size = os.path.getsize(download_path)
-    if media_size == download_size:
+    if not media_size or media_size == download_size:
         logger.success(f"{_t('Successfully downloaded')} - {ui_file_name}")
     else:
         logger.warning(
@@ -77,8 +117,18 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
             f"{download_size}, {_t('actual')}: "
             f"{media_size}, {_t('file name')}: {ui_file_name}"
         )
-        os.remove(download_path)
-        raise pyrogram.errors.exceptions.bad_request_400.BadRequest()
+        backup_path = download_path + ".bak"
+        try:
+            os.replace(download_path, backup_path)
+            logger.warning(
+                f"{_t('Media downloaded with wrong size')} -> backup: {backup_path}"
+            )
+        except OSError:
+            if os.path.exists(download_path):
+                os.remove(download_path)
+        raise _PartialMediaInvalidError(
+            f"size mismatch: {download_size}/{media_size}"
+        )
 
 
 def _move_to_download_path(temp_download_path: str, download_path: str):
@@ -96,7 +146,504 @@ def _move_to_download_path(temp_download_path: str, download_path: str):
 
     directory, _ = os.path.split(download_path)
     os.makedirs(directory, exist_ok=True)
-    shutil.move(temp_download_path, download_path)
+    try:
+        os.replace(temp_download_path, download_path)
+        return
+    except OSError:
+        pass
+    part_path = download_path + ".part"
+    try:
+        shutil.copyfile(temp_download_path, part_path)
+        os.replace(part_path, download_path)
+        os.remove(temp_download_path)
+    except Exception:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
+
+
+def _partial_path(temp_file_name: str) -> str:
+    """Return resumable partial file path for a temp target."""
+    return temp_file_name + ".temp"
+
+
+def _partial_size(temp_file_name: str) -> int:
+    """Return bytes already written to the resumable partial file."""
+    try:
+        return os.path.getsize(_partial_path(temp_file_name))
+    except OSError:
+        return 0
+
+
+def _set_node_error(node: TaskNode, message_id, error: Optional[str]) -> None:
+    """Store last error globally and per-message for shared batch nodes."""
+    node.last_error = error
+    if message_id is None:
+        return
+    key = int(message_id)
+    if error is None:
+        node.last_errors.pop(key, None)
+    else:
+        node.last_errors[key] = error
+
+
+def _set_node_skip_reason(node: TaskNode, message_id, reason: Optional[str]) -> None:
+    """Store last skip reason globally and per-message."""
+    node.last_skip_reason = reason
+    if message_id is None:
+        return
+    key = int(message_id)
+    if reason is None:
+        node.last_skip_reasons.pop(key, None)
+    else:
+        node.last_skip_reasons[key] = reason
+
+
+def _get_node_error(node: TaskNode, message_id) -> Optional[str]:
+    """Read per-message error with fallback to shared field."""
+    if message_id is None:
+        return node.last_error
+    return node.last_errors.get(int(message_id), node.last_error)
+
+
+def _free_bytes(path: str) -> int:
+    """Return free bytes on the filesystem containing path."""
+    probe = os.path.dirname(path) or "."
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        return shutil.disk_usage(probe or ".").free
+    except OSError:
+        return -1
+
+
+def _check_disk_space(
+    temp_file_name: str, file_name: str, media_size: int, existing: int
+) -> Optional[str]:
+    """Return error message if there is not enough space for the download."""
+    if media_size <= 0:
+        return None
+    needed = max(0, media_size - existing)
+    if needed <= 0:
+        return None
+    margin = 16 * 1024 * 1024
+    for path in (_partial_path(temp_file_name), file_name):
+        free = _free_bytes(path)
+        if 0 <= free < needed + margin:
+            return (
+                f"insufficient disk space for {path}: "
+                f"free={free}, need={needed + margin}"
+            )
+    return None
+
+
+async def _stream_media_to_temp(
+    client: pyrogram.Client,
+    media,
+    message_id: int,
+    temp_file_name: str,
+    media_size: int,
+    ui_file_name: str,
+    task_start_time: float,
+    node: TaskNode,
+) -> str:
+    """Stream media into ``<temp>.temp`` from existing offset, supporting resume."""
+    part_path = _partial_path(temp_file_name)
+    os.makedirs(os.path.dirname(part_path), exist_ok=True)
+    existing = _partial_size(temp_file_name)
+    if media_size and existing > media_size:
+        os.remove(part_path)
+        existing = 0
+    if media_size and existing == media_size:
+        return part_path
+
+    file_id_obj = FileId.decode(media.file_id)
+    offset_chunks = existing // CHUNK_SIZE
+    skip = existing % CHUNK_SIZE
+    written = existing
+    if existing:
+        await update_download_status(
+            existing,
+            media_size,
+            message_id,
+            ui_file_name,
+            task_start_time,
+            node,
+            client,
+        )
+
+    with open(part_path, "ab" if existing else "wb") as file:
+        async for chunk in client.get_file(
+            file_id_obj, media_size, 0, offset_chunks
+        ):
+            if skip:
+                chunk = chunk[skip:]
+                skip = 0
+            if not chunk:
+                continue
+            file.write(chunk)
+            file.flush()
+            written += len(chunk)
+            await update_download_status(
+                written,
+                media_size,
+                message_id,
+                ui_file_name,
+                task_start_time,
+                node,
+                client,
+            )
+
+    if media_size and written != media_size:
+        raise _PartialMediaInvalidError(
+            f"incomplete download: {written}/{media_size}"
+        )
+    return part_path
+
+
+def _message_job_key(node: TaskNode, message_id: int) -> str:
+    """Build durable task_key for one message job."""
+    task_id = str(node.task_id or "")
+    if task_id:
+        return f"{task_id}:{message_id}"
+    return f"msg:{node.chat_id}:{message_id}"
+
+
+def _task_status_from_download(status: DownloadStatus) -> str:
+    """Map DownloadStatus to persisted task status."""
+    if status is DownloadStatus.SuccessDownload:
+        return "success"
+    if status is DownloadStatus.SkipDownload:
+        return "skipped"
+    if status is DownloadStatus.FailedDownload:
+        return "failed"
+    return "running"
+
+
+def _persist_message_job(
+    node: TaskNode, message: pyrogram.types.Message, status: str = "running"
+) -> bool:
+    """Persist a queued message download job; skip already-successful jobs."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return True
+    payload = task_node_to_payload(node)
+    payload["message_id"] = message.id
+    task_key = _message_job_key(node, message.id)
+    try:
+        with database.session() as session:
+            if get_task_status(session, task_key) == "success":
+                return False
+            upsert_task(
+                session,
+                task_key=task_key,
+                task_type="download_message",
+                chat_id=app.resolve_storage_chat_id(node.chat_id),
+                status=status,
+                payload=payload,
+                total_count=1,
+            )
+        return True
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"持久化下载任务失败: {exc}")
+        return True
+
+
+def _mark_message_job_running(node: TaskNode, message_id: int) -> None:
+    """Mark a message job as actively running and clear stale errors."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(
+                session,
+                _message_job_key(node, message_id),
+                "running",
+                error="",
+                progress_message_id=message_id,
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"标记任务 running 失败: {exc}")
+
+
+def _mark_message_job_pending(
+    node: TaskNode, message_id: int, error: Optional[str] = None
+) -> None:
+    """Reset a message job back to pending."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(
+                session,
+                _message_job_key(node, message_id),
+                "pending",
+                error=error,
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"重置下载任务为 pending 失败: {exc}")
+
+
+def _finish_message_job(
+    node: TaskNode,
+    message_id: int,
+    status: DownloadStatus,
+    error: Optional[str] = None,
+) -> None:
+    """Update persisted message job status, counters and error."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    task_status = _task_status_from_download(status)
+    error_text = (
+        "" if status is not DownloadStatus.FailedDownload else (error or "")
+    )
+    try:
+        with database.session() as session:
+            update_task_status(
+                session,
+                _message_job_key(node, message_id),
+                task_status,
+                error=error_text,
+                success_count=1 if status is DownloadStatus.SuccessDownload else 0,
+                failed_count=1 if status is DownloadStatus.FailedDownload else 0,
+                skipped_count=1 if status is DownloadStatus.SkipDownload else 0,
+                progress_message_id=message_id,
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"更新下载任务状态失败: {exc}")
+
+
+def _recover_tasks_on_startup() -> None:
+    """Reset unfinished persisted tasks on startup."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            stats = reset_interrupted_tasks(session)
+        logger.info(
+            f"任务恢复完成：待重新排队 {stats['requeued']}，"
+            f"中断的任务 {stats['interrupted']}"
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"任务恢复失败: {exc}")
+
+
+def _claim_next_pending_job(exclude_keys: Optional[List[str]] = None):
+    """Claim one pending message job from the database."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return None
+    with database.session() as session:
+        rows = claim_pending_message_jobs(
+            session, limit=1, exclude_keys=exclude_keys
+        )
+        if not rows:
+            return None
+        return {
+            "task_key": rows[0].task_key,
+            "payload": dict(rows[0].payload or {}),
+        }
+
+
+def _mark_job_failed(task_key: str, error: str) -> None:
+    """Mark a persisted job failed with error message."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(session, task_key, "failed", error=error)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"标记任务失败状态出错: {exc}")
+
+
+def _mark_job_pending(task_key: str, error: str) -> None:
+    """Reset a persisted job back to pending with retry error."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(session, task_key, "pending", error=error)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"标记任务 pending 状态出错: {exc}")
+
+
+async def pending_queue_loop(client: pyrogram.client.Client):
+    """Claim persisted pending message jobs with bounded queue and retry."""
+    while app.is_running:
+        try:
+            if (
+                throttle.is_cooling_down()
+                or get_download_state() is DownloadState.StopDownload
+            ):
+                await asyncio.sleep(0.5)
+                continue
+            capacity = max(1, int(app.max_download_task or 1))
+            if queue.qsize() + _processing_count >= capacity:
+                await asyncio.sleep(0.2)
+                continue
+            now = time.time()
+            blocked = [
+                key
+                for key, (_, retry_at) in _QUEUE_RETRY_STATE.items()
+                if retry_at > now
+            ]
+            blocked.extend(_direct_queued_keys)
+            job = _claim_next_pending_job(exclude_keys=blocked)
+            if job is None:
+                await asyncio.sleep(0.5)
+                continue
+            task_key = job["task_key"]
+            try:
+                payload = job["payload"]
+                message_id = payload.get("message_id")
+                node = payload_to_task_node(payload)
+                node.client = client
+                message = await client.get_messages(
+                    chat_id=node.chat_id, message_ids=message_id
+                )
+                if not message or getattr(message, "empty", False):
+                    _QUEUE_RETRY_STATE.pop(task_key, None)
+                    _mark_job_failed(task_key, "message not found")
+                else:
+                    _QUEUE_RETRY_STATE.pop(task_key, None)
+                    node.total_task += 1
+                    node.download_status[message_id] = DownloadStatus.Downloading
+                    node.is_running = True
+                    await queue.put((message, node))
+            except Exception as job_exc:  # pylint: disable=broad-except
+                retry_count = _QUEUE_RETRY_STATE.get(task_key, (0, 0))[0] + 1
+                if retry_count >= QUEUE_RETRY_MAX:
+                    _QUEUE_RETRY_STATE.pop(task_key, None)
+                    _mark_job_failed(
+                        task_key, f"queue failed after retries: {job_exc}"
+                    )
+                else:
+                    delay = min(QUEUE_RETRY_BASE**retry_count, 60)
+                    _QUEUE_RETRY_STATE[task_key] = (
+                        retry_count,
+                        time.time() + delay,
+                    )
+                    _mark_job_pending(
+                        task_key,
+                        f"queue retry {retry_count}: {job_exc}",
+                    )
+                    logger.warning(
+                        f"待处理任务队列异常（第 {retry_count} 次，{delay}s 后重试）: "
+                        f"{job_exc}"
+                    )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"待处理任务队列异常: {exc}")
+        await asyncio.sleep(0.2)
+
+
+def _extract_media_info(message: pyrogram.types.Message):
+    """Return (media_type, file_unique_id) for the first matching media type."""
+    for media_type in app.media_types or [
+        "audio",
+        "photo",
+        "video",
+        "document",
+        "voice",
+        "video_note",
+    ]:
+        media = getattr(message, media_type, None)
+        if media is not None:
+            return media_type, getattr(media, "file_unique_id", None)
+    return None, None
+
+
+def _fingerprint_exists(file_unique_id: Optional[str]) -> bool:
+    """Check whether file_unique_id already archived (global dedup)."""
+    if not file_unique_id:
+        return False
+    try:
+        database = get_database()
+    except DatabaseError:
+        return False
+    with database.session() as session:
+        return has_fingerprint(session, file_unique_id)
+
+
+def _record_download_result(
+    node: TaskNode,
+    message: pyrogram.types.Message,
+    download_status: DownloadStatus,
+    file_name: Optional[str],
+):
+    """Persist download history and dedup fingerprint."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    media_type, file_unique_id = _extract_media_info(message)
+    file_size = None
+    if file_name and os.path.exists(file_name):
+        file_size = os.path.getsize(file_name)
+    status_map = {
+        DownloadStatus.SuccessDownload: "success",
+        DownloadStatus.SkipDownload: "skipped",
+        DownloadStatus.FailedDownload: "failed",
+        DownloadStatus.Downloading: "downloading",
+    }
+    status_str = status_map.get(download_status, "unknown")
+    try:
+        with database.session() as session:
+            record_download_history(
+                session,
+                chat_id=app.resolve_storage_chat_id(node.chat_id),
+                message_id=int(message.id),
+                status=status_str,
+                file_name=os.path.basename(file_name) if file_name else None,
+                media_type=media_type,
+                file_size=file_size,
+                file_unique_id=file_unique_id,
+                local_path=file_name,
+                task_id=str(node.task_id) if node.task_id else None,
+            )
+            skip_reason = node.last_skip_reasons.get(
+                int(message.id), node.last_skip_reason
+            )
+            mark_downloaded = download_status is DownloadStatus.SuccessDownload or (
+                download_status is DownloadStatus.SkipDownload
+                and skip_reason in ("exists", "dedup")
+            )
+            if mark_downloaded:
+                mark_package_items_downloaded(
+                    session,
+                    app.resolve_storage_chat_id(node.chat_id),
+                    int(message.id),
+                )
+            if download_status is DownloadStatus.SuccessDownload and file_unique_id:
+                add_fingerprint(
+                    session,
+                    file_unique_id=file_unique_id,
+                    chat_id=app.resolve_storage_chat_id(node.chat_id),
+                    message_id=int(message.id),
+                    file_name=os.path.basename(file_name) if file_name else None,
+                    local_path=file_name,
+                )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"记录下载历史失败: {exc}")
 
 
 def _check_timeout(retry: int, _: int):
@@ -163,6 +710,17 @@ def _is_exist(file_path: str) -> bool:
 # pylint: disable = R0912
 
 
+def _resolve_dirname(chat_id: Union[int, str], message: pyrogram.types.Message) -> str:
+    """Resolve download directory name; Saved Messages keeps the ``me`` folder."""
+    if message.chat and message.chat.title:
+        return validate_title(f"{message.chat.title}")
+    if str(chat_id).lower() == "me" or (
+        app.self_user_id is not None and str(chat_id) == str(app.self_user_id)
+    ):
+        return "me"
+    return validate_title(f"{chat_id}")
+
+
 async def _get_media_meta(
     chat_id: Union[int, str],
     message: pyrogram.types.Message,
@@ -191,9 +749,7 @@ async def _get_media_meta(
 
     file_name = None
     temp_file_name = None
-    dirname = validate_title(f"{chat_id}")
-    if message.chat and message.chat.title:
-        dirname = validate_title(f"{message.chat.title}")
+    dirname = _resolve_dirname(chat_id, message)
 
     if message.date:
         datetime_dir_name = message.date.strftime(app.date_format)
@@ -256,26 +812,78 @@ async def _get_media_meta(
     return truncate_filename(file_name), truncate_filename(temp_file_name), file_format
 
 
+def _mark_package_downloaded(chat_id, message_id: int) -> None:
+    """Mark package items for a message as downloaded."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            mark_package_items_downloaded(
+                session,
+                app.resolve_storage_chat_id(chat_id),
+                int(message_id),
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"标记资源包条目已下载失败: {exc}")
+
+
 async def add_download_task(
     message: pyrogram.types.Message,
     node: TaskNode,
+    enqueue: bool = True,
 ):
-    """Add Download task"""
+    """Add Download task."""
     if message.empty:
         return False
     node.download_status[message.id] = DownloadStatus.Downloading
-    await queue.put((message, node))
+    if not _persist_message_job(node, message, status="pending"):
+        _mark_package_downloaded(node.chat_id, message.id)
+        return False
+    if enqueue:
+        _direct_queued_keys.add(_message_job_key(node, message.id))
+        await queue.put((message, node))
     node.total_task += 1
     return True
+
+
+async def enqueue_download_messages(chat_id: int, message_ids):
+    """Fetch messages and add them to the durable pending queue (Web API)."""
+    client = app.client
+    if client is None:
+        raise RuntimeError("telegram client not ready")
+    ids = list(message_ids)
+    queued = 0
+    for index in range(0, len(ids), 200):
+        batch = ids[index : index + 200]
+        messages = await client.get_messages(chat_id=chat_id, message_ids=batch)
+        if not isinstance(messages, list):
+            messages = [messages]
+        for message in messages:
+            if message is None or getattr(message, "empty", False):
+                continue
+            _, file_unique_id = _extract_media_info(message)
+            if (
+                app.enable_global_dedup
+                and file_unique_id
+                and _fingerprint_exists(file_unique_id)
+            ):
+                _mark_package_downloaded(chat_id, message.id)
+                continue
+            node = TaskNode(chat_id=chat_id)
+            node.client = client
+            node.is_running = True
+            if await add_download_task(message, node, enqueue=False):
+                queued += 1
+    return queued
 
 
 async def save_msg_to_file(
     app, chat_id: Union[int, str], message: pyrogram.types.Message
 ):
     """Write message text into file"""
-    dirname = validate_title(
-        message.chat.title if message.chat and message.chat.title else str(chat_id)
-    )
+    dirname = _resolve_dirname(chat_id, message)
     datetime_dir_name = message.date.strftime(app.date_format) if message.date else "0"
 
     file_save_path = app.get_file_save_path("msg", dirname, datetime_dir_name)
@@ -312,38 +920,59 @@ async def download_task(
         app.set_download_id(node, message.id, download_status)
 
     node.download_status[message.id] = download_status
-
-    file_size = os.path.getsize(file_name) if file_name else 0
-
-    await upload_telegram_chat(
-        client,
-        node.upload_user if node.upload_user else client,
-        app,
-        node,
-        message,
-        download_status,
-        file_name,
+    set_download_result_status(
+        node.chat_id, message.id, _task_status_from_download(download_status)
     )
+    _record_download_result(node, message, download_status, file_name)
+
+    file_size = 0
+    if file_name:
+        try:
+            file_size = os.path.getsize(file_name)
+        except OSError:
+            file_size = 0
+
+    try:
+        await upload_telegram_chat(
+            client,
+            node.upload_user if node.upload_user else client,
+            app,
+            node,
+            message,
+            download_status,
+            file_name,
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"Message[{message.id}] 后处理转发/上传异常: {exc}")
 
     # rclone upload
     if (
         not node.upload_telegram_chat_id
         and download_status is DownloadStatus.SuccessDownload
+        and file_name
     ):
         ui_file_name = file_name
         if app.hide_file_name:
             ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(
-            file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
-        ):
-            node.upload_success_count += 1
+        try:
+            if await app.upload_file(
+                file_name,
+                update_cloud_upload_stat,
+                (node, message.id, ui_file_name),
+            ):
+                node.upload_success_count += 1
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"Message[{message.id}] rclone 上传异常: {exc}")
 
-    await report_bot_download_status(
-        node.bot,
-        node,
-        download_status,
-        file_size,
-    )
+    try:
+        await report_bot_download_status(
+            node.bot,
+            node,
+            download_status,
+            file_size,
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"Message[{message.id}] 状态上报异常: {exc}")
 
 
 # pylint: disable = R0915,R0914
@@ -396,7 +1025,20 @@ async def download_media(
     task_start_time: float = time.time()
     media_size = 0
     _media = None
-    message = await fetch_message(client, message)
+    selected_media_type = None
+    original_message_id = getattr(message, "id", None)
+    _set_node_error(node, original_message_id, None)
+    _set_node_skip_reason(node, original_message_id, None)
+    try:
+        message = await fetch_message(client, message)
+    except Exception as e:
+        _set_node_error(node, original_message_id, f"fetch failed: {e}")
+        logger.error(
+            f"Message[{original_message_id}]: "
+            f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
+            exc_info=True,
+        )
+        return DownloadStatus.FailedDownload, None
     try:
         for _type in media_types:
             _media = getattr(message, _type, None)
@@ -406,6 +1048,14 @@ async def download_media(
                 node.chat_id, message, _media, _type
             )
             media_size = getattr(_media, "file_size", 0)
+            file_unique_id = getattr(_media, "file_unique_id", None)
+            if app.enable_global_dedup and _fingerprint_exists(file_unique_id):
+                _set_node_skip_reason(node, message.id, "dedup")
+                logger.info(
+                    f"id={message.id} file_unique_id={file_unique_id} "
+                    f"{_t('already download,download skipped')}."
+                )
+                return DownloadStatus.SkipDownload, None
 
             ui_file_name = file_name
             if app.hide_file_name:
@@ -414,18 +1064,27 @@ async def download_media(
             if _can_download(_type, file_formats, file_format):
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
-                    if file_size or file_size == media_size:
+                    if file_size and (not media_size or file_size == media_size):
+                        _set_node_skip_reason(node, message.id, "exists")
                         logger.info(
                             f"id={message.id} {ui_file_name} "
                             f"{_t('already download,download skipped')}.\n"
                         )
 
                         return DownloadStatus.SkipDownload, None
+                    if media_size and file_size != media_size:
+                        logger.warning(
+                            f"id={message.id} {ui_file_name} size mismatch "
+                            f"({file_size}/{media_size}), redownloading."
+                        )
             else:
+                _set_node_skip_reason(node, message.id, "format")
                 return DownloadStatus.SkipDownload, None
 
+            selected_media_type = _type
             break
     except Exception as e:
+        _set_node_error(node, message.id, str(e))
         logger.error(
             f"Message[{message.id}]: "
             f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
@@ -433,60 +1092,180 @@ async def download_media(
         )
         return DownloadStatus.FailedDownload, None
     if _media is None:
+        _set_node_skip_reason(node, message.id, "no_media")
         return DownloadStatus.SkipDownload, None
 
     message_id = message.id
-
-    for retry in range(3):
+    attempt = 0
+    file_ref_retries = 0
+    downgraded_restart = False
+    while attempt < 3:
+        attempt += 1
+        retry_index = attempt - 1
+        existing_before = _partial_size(temp_file_name)
+        resumed_this_attempt = existing_before > 0
+        disk_error = _check_disk_space(
+            temp_file_name, file_name, media_size, existing_before
+        )
+        if disk_error:
+            _set_node_error(node, message_id, disk_error)
+            logger.error(f"Message[{message.id}]: {disk_error}")
+            break
         try:
-            temp_download_path = await client.download_media(
-                message,
-                file_name=temp_file_name,
-                progress=update_download_status,
-                progress_args=(
+            if hasattr(client, "get_file"):
+                part_path = await _stream_media_to_temp(
+                    client,
+                    _media,
                     message_id,
+                    temp_file_name,
+                    media_size,
                     ui_file_name,
                     task_start_time,
                     node,
-                    client,
-                ),
-            )
+                )
+                if os.path.exists(temp_file_name):
+                    os.remove(temp_file_name)
+                os.replace(part_path, temp_file_name)
+                temp_download_path = temp_file_name
+            else:
+                temp_download_path = await client.download_media(
+                    message,
+                    file_name=temp_file_name,
+                    progress=update_download_status,
+                    progress_args=(
+                        message_id,
+                        ui_file_name,
+                        task_start_time,
+                        node,
+                        client,
+                    ),
+                )
 
             if temp_download_path and isinstance(temp_download_path, str):
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
                 await asyncio.sleep(0.5)
                 _move_to_download_path(temp_download_path, file_name)
-                # TODO: if not exist file size or media
+                _set_node_error(node, message_id, None)
                 return DownloadStatus.SuccessDownload, file_name
-        except pyrogram.errors.exceptions.bad_request_400.BadRequest:
-            logger.warning(
-                f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
-            )
+        except _FILE_REFERENCE_ERRORS:
             await asyncio.sleep(RETRY_TIME_OUT)
-            message = await fetch_message(client, message)
-            if _check_timeout(retry, message.id):
+            try:
+                message = await fetch_message(client, message)
+                refreshed_media = (
+                    getattr(message, selected_media_type, None)
+                    if selected_media_type
+                    else None
+                )
+            except Exception as fetch_err:
+                _set_node_error(node, message_id, f"refetch failed: {fetch_err}")
+                logger.error(
+                    f"Message[{message.id}]: refetch failed: {fetch_err}",
+                    exc_info=True,
+                )
+                break
+            if refreshed_media is None:
+                _set_node_error(
+                    node,
+                    message_id,
+                    f"refetch failed: media missing ({selected_media_type})",
+                )
+                logger.error(
+                    f"Message[{message.id}]: refetch failed: "
+                    f"media missing ({selected_media_type})"
+                )
+                break
+            _media = refreshed_media
+            refreshed_size = int(getattr(_media, "file_size", 0) or 0)
+            if refreshed_size:
+                media_size = refreshed_size
+            progressed = _partial_size(temp_file_name) > existing_before
+            file_ref_retries = 0 if progressed else file_ref_retries + 1
+            if file_ref_retries >= MAX_FILE_REF_RETRIES:
+                _set_node_error(
+                    node, message_id, "file reference expired after 3 retries"
+                )
                 # pylint: disable = C0301
                 logger.error(
                     f"Message[{message.id}]: "
                     f"{_t('file reference expired for 3 retries, download skipped.')}"
                 )
+                break
+            logger.warning(
+                f"Message[{message.id}]: "
+                f"{_t('file reference expired, refetching')}..."
+            )
+            attempt -= 1
+        except _PartialMediaInvalidError as invalid_err:
+            if resumed_this_attempt and not downgraded_restart:
+                downgraded_restart = True
+                part_path = _partial_path(temp_file_name)
+                try:
+                    if os.path.exists(part_path):
+                        os.remove(part_path)
+                    backup_path = temp_file_name + ".bak"
+                    if os.path.exists(backup_path):
+                        os.remove(backup_path)
+                except OSError as remove_err:
+                    logger.warning(
+                        f"Message[{message.id}]: failed to remove partial file: "
+                        f"{remove_err}"
+                    )
+                logger.warning(
+                    f"Message[{message.id}] resumed partial file invalid "
+                    f"({invalid_err}), restarting from scratch."
+                )
+                attempt -= 1
+                continue
+            _set_node_error(
+                node, message_id, f"size verification failed: {invalid_err}"
+            )
+            logger.error(
+                f"Message[{message.id}]: download size verification failed: "
+                f"{invalid_err}",
+                exc_info=True,
+            )
+            break
+        except pyrogram.errors.exceptions.bad_request_400.BadRequest as bad_err:
+            _set_node_error(node, message_id, f"BadRequest: {bad_err}")
+            logger.error(
+                f"Message[{message.id}]: BadRequest: {bad_err}",
+                exc_info=True,
+            )
+            break
         except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
-            await asyncio.sleep(wait_err.value)
+            throttle.set_cooldown(wait_err.value)
+            notify("flood_wait", f"Message[{message.id}] FloodWait {wait_err.value}s")
+            node.flood_wait = True
+            node.flood_wait_ids.add(message.id)
+            _set_node_error(node, message_id, f"FloodWait {wait_err.value}s")
             logger.warning("Message[{}]: FlowWait {}", message.id, wait_err.value)
-            _check_timeout(retry, message.id)
+            break
+        except OSError as os_err:
+            _set_node_error(node, message_id, f"OSError: {os_err}")
+            backoff = min(RETRY_BACKOFF_BASE * (2**retry_index), 40)
+            logger.warning(
+                f"Message[{message.id}] OSError: {os_err}, retry after {backoff}s"
+            )
+            await asyncio.sleep(backoff)
+            if _check_timeout(retry_index, message.id):
+                logger.error(
+                    f"Message[{message.id}]: OSError retry exhausted, download skipped."
+                )
         except TypeError:
             # pylint: disable = C0301
+            _set_node_error(node, message_id, "download timeout")
             logger.warning(
                 f"{_t('Timeout Error occurred when downloading Message')}[{message.id}], "
                 f"{_t('retrying after')} {RETRY_TIME_OUT} {_t('seconds')}"
             )
             await asyncio.sleep(RETRY_TIME_OUT)
-            if _check_timeout(retry, message.id):
+            if _check_timeout(retry_index, message.id):
                 logger.error(
                     f"Message[{message.id}]: {_t('Timing out after 3 reties, download skipped.')}"
                 )
         except Exception as e:
             # pylint: disable = C0301
+            _set_node_error(node, message_id, str(e))
             logger.error(
                 f"Message[{message.id}]: "
                 f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
@@ -494,6 +1273,8 @@ async def download_media(
             )
             break
 
+    if _get_node_error(node, message_id) is None:
+        _set_node_error(node, message_id, "download failed")
     return DownloadStatus.FailedDownload, None
 
 
@@ -513,6 +1294,13 @@ def _check_config() -> bool:
             retention="10 days",
             level=app.log_level,
         )
+        logger.add(
+            os.path.join(app.log_file_path, "download.log"),
+            rotation="10 MB",
+            retention="10 days",
+            level=app.log_level,
+            filter=lambda record: "download" in record["message"].lower(),
+        )
     except Exception as e:
         logger.exception(f"load config error: {e}")
         return False
@@ -522,21 +1310,102 @@ def _check_config() -> bool:
 
 async def worker(client: pyrogram.client.Client):
     """Work for download task"""
+    global _processing_count  # pylint: disable=global-statement
     while app.is_running:
+        item = None
+        counted = False
         try:
             item = await queue.get()
+            _processing_count += 1
+            counted = True
             message = item[0]
             node: TaskNode = item[1]
 
+            if (
+                throttle.is_cooling_down()
+                or get_download_state() is DownloadState.StopDownload
+            ):
+                await queue.put(item)
+                item = None
+                await asyncio.sleep(0.5)
+                continue
+
+            task_key = _message_job_key(node, message.id)
+            _direct_queued_keys.discard(task_key)
+            _mark_message_job_running(node, message.id)
+
             if node.is_stop_transmission:
+                node.download_status[message.id] = DownloadStatus.FailedDownload
+                _set_node_error(node, message.id, "stopped by user")
+                _finish_message_job(
+                    node,
+                    message.id,
+                    DownloadStatus.FailedDownload,
+                    error="stopped by user",
+                )
+                item = None
                 continue
 
             if node.client:
                 await download_task(node.client, message, node)
             else:
                 await download_task(client, message, node)
+            flood_ids = getattr(node, "flood_wait_ids", None)
+            if flood_ids:
+                is_flood = message.id in flood_ids
+                flood_ids.discard(message.id)
+                if not flood_ids:
+                    node.flood_wait = False
+            else:
+                is_flood = bool(getattr(node, "flood_wait", False))
+                if is_flood:
+                    node.flood_wait = False
+            error = _get_node_error(node, message.id)
+            if is_flood:
+                _mark_message_job_pending(node, message.id, error=error)
+            else:
+                status = node.download_status.get(
+                    message.id, DownloadStatus.FailedDownload
+                )
+                _finish_message_job(
+                    node,
+                    message.id,
+                    status,
+                    error=error if status is DownloadStatus.FailedDownload else None,
+                )
+            item = None
+        except asyncio.CancelledError:
+            if item is not None:
+                message = item[0]
+                node = item[1]
+                try:
+                    _mark_message_job_pending(node, message.id, error="")
+                    _direct_queued_keys.add(_message_job_key(node, message.id))
+                    queue.put_nowait(item)
+                    item = None
+                except Exception as cancel_err:  # pylint: disable=broad-except
+                    logger.warning(f"回收取消任务失败: {cancel_err}")
+            raise
         except Exception as e:
             logger.exception(f"{e}")
+            if item is not None:
+                message = item[0]
+                node = item[1]
+                try:
+                    node.download_status[message.id] = DownloadStatus.FailedDownload
+                    _set_node_error(node, message.id, str(e))
+                    _finish_message_job(
+                        node,
+                        message.id,
+                        DownloadStatus.FailedDownload,
+                        error=str(e),
+                    )
+                except Exception as finish_err:  # pylint: disable=broad-except
+                    logger.warning(f"更新失败任务状态出错: {finish_err}")
+                item = None
+        finally:
+            if counted:
+                _processing_count = max(0, _processing_count - 1)
 
 
 async def download_chat_task(
@@ -650,8 +1519,10 @@ async def stop_server(client: pyrogram.Client):
 def main():
     """Main function of the downloader."""
     tasks = []
+    pending_task = None
     try:
         init_database(app.mysql_config)
+        _recover_tasks_on_startup()
     except DatabaseError as exc:
         logger.error(f"数据库不可用，启动中止：{exc}")
         raise SystemExit(1) from exc
@@ -663,7 +1534,7 @@ def main():
         proxy=app.proxy,
         workdir=app.session_file_path,
         start_timeout=app.start_timeout,
-        no_updates=True,
+        no_updates=False,
     )
     try:
         app.pre_run()
@@ -672,12 +1543,35 @@ def main():
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
         app.loop.run_until_complete(start_server(client))
+        me = getattr(client, "me", None) or app.loop.run_until_complete(
+            client.get_me()
+        )
+        app.self_user_id = getattr(me, "id", None)
+        app.load_state_from_database()
+        app.client = client
+        app.enqueue_download_messages = enqueue_download_messages
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         app.loop.create_task(download_all_chat(client))
+        pending_task = app.loop.create_task(pending_queue_loop(client))
         for _ in range(app.max_download_task):
             task = app.loop.create_task(worker(client))
             tasks.append(task)
+
+        def _adjust_workers(value: int):
+            while len(tasks) < value:
+                tasks.append(app.loop.create_task(worker(client)))
+            while len(tasks) > value:
+                extra = tasks.pop()
+                extra.cancel()
+
+        def _set_concurrency(value: int):
+            try:
+                app.loop.call_soon_threadsafe(_adjust_workers, value)
+            except RuntimeError:
+                _adjust_workers(value)
+
+        app.set_concurrency = _set_concurrency
 
         if app.bot_token:
             app.loop.run_until_complete(
@@ -695,6 +1589,8 @@ def main():
         app.loop.run_until_complete(stop_server(client))
         for task in tasks:
             task.cancel()
+        if pending_task:
+            pending_task.cancel()
         logger.info(_t("Stopped!"))
         # check_for_updates(app.proxy)
         logger.info(f"{_t('update config')}......")

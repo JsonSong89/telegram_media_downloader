@@ -83,6 +83,15 @@
         }
       });
 
+      function statusHtml(status) {
+        status = status || 'downloading';
+        var color = status === 'failed' ? '#FF5722'
+          : status === 'skipped' ? '#999'
+          : status === 'success' ? '#5FB878'
+          : '#009688';
+        return '<span style="color:' + color + '">' + status + '</span>';
+      }
+
       download_state_change = function(e) {
         $.ajax({
         url: "set_download_state?state=" + e.dataset.value
@@ -107,6 +116,11 @@
           { field: 'id', title: 'id', width: 100 }
           , { field: 'filename', title: 'file name', align: 'center' }
           , { field: 'total_size', title: 'total byte', align: 'center' }
+          , {
+            field: 'status', title: 'status', width: 130, align: 'center', templet: function (d) {
+              return statusHtml(d.status)
+            }
+          }
           , {
             field: 'download_progress', title: 'download progress', align: 'center', templet: function (d) {
               var ys = '';
@@ -164,6 +178,9 @@
                   var download_speed_obj = $('div[lay-filter="down_speed-' + result[i].chat + '-' + result[i].id + '"]')
                   download_speed_obj.html(result[i].download_speed)
 
+                  var status_obj = $('div[lay-filter="down_status-' + result[i].chat + '-' + result[i].id + '"]')
+                  status_obj.html(statusHtml(result[i].status))
+
                   if (progress == 100) {
                     var device_obj = $('div[lay-filter="down-' + result[i].chat + '-' + result[i].id + '"] div')
                     device_obj.removeClass("layui-bg-blue")
@@ -198,6 +215,7 @@
                 '<td data-field="id" data-key="1-0-1" class=""><div class="layui-table-cell laytable-cell-1-0-1">' + result[i].id + '</div></td>' +
                 '<td data-field="filename" data-key="1-0-2" class=""><div class="layui-table-cell laytable-cell-1-0-2" align="center">' + result[i].filename + '</div></td>' +
                 '<td data-field="total_size" data-key="1-0-3" class=""><div class="layui-table-cell laytable-cell-1-0-3" align="center">' + result[i].total_size + '</div></td>' +
+                '<td data-field="status" data-key="1-0-3" class=""><div class="layui-table-cell laytable-cell-1-0-3" align="center" lay-filter="down_status-' + result[i].chat + '-' + result[i].id + '">' + statusHtml(result[i].status) + '</div></td>' +
                 '<td data-field="download_progress" data-key="1-0-4" data-content="' + result[i].download_progress + '" class=""><div class="layui-table-cell laytable-cell-1-0-4" align="center"><div class="layui-progress layui-progress-big" lay-showpercent="true" lay-filter="down-' + result[i].chat + '-' + result[i].id + '"><div class="layui-progress-bar layui-bg-blue" lay-percent="' + result[i].download_progress + '%" style="width: ' + result[i].download_progress + '%;"><span class="layui-progress-text">' + result[i].download_progress + '%</span></div></div></div></td>' +
                 '<td data-field="download_speed" data-key="1-0-5" class=""><div class="layui-table-cell laytable-cell-1-0-5" align="center"lay-filter="down_speed-' + result[i].chat + '-' + result[i].id + '">' + result[i].download_speed + '</div></td>' +
                 "  </tr>";

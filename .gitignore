@@ -70,3 +70,7 @@ config.yaml
 data.yaml
 *.scss
 *.css.map
+
+# Web frontend
+web/node_modules/
+web/tsconfig.tsbuildinfo

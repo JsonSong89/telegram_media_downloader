@@ -4,18 +4,22 @@ import os
 import platform
 import queue
 import sys
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 from typing import List, Union
 
 import mock
 import pyrogram
 
+import media_downloader
 from media_downloader import (
     _can_download,
     _check_config,
     _get_media_meta,
     _is_exist,
+    _resolve_dirname,
     app,
     download_all_chat,
     download_media,
@@ -26,6 +30,9 @@ from media_downloader import (
 )
 from module.app import Application, DownloadStatus, TaskNode
 from module.cloud_drive import CloudDriveConfig
+from module.database import reset_database
+from module.download_stat import DownloadState, set_download_state
+from module.throttle import throttle
 from module.pyrogram_extension import (
     get_extension,
     record_download_status,
@@ -57,7 +64,7 @@ MOCK_CONF = {
     "file_formats": {"audio": ["all"], "voice": ["all"], "video": ["all"]},
     "save_path": MOCK_DIR,
     "file_name_prefix": ["message_id", "caption", "file_name"],
-    "mysql": {"url": "sqlite:////tmp/tdl_test.db", "auto_migrate": False},
+    "mysql": {"url": "sqlite:////tmp/tdl_test.db", "auto_migrate": True},
 }
 
 event_str = "asyncio.AbstractEventLoop.run_forever"
@@ -88,6 +95,9 @@ def os_get_file_size(file: str) -> int:
 
 
 def rest_app(conf: dict):
+    reset_database()
+    if os.path.exists("/tmp/tdl_test.db"):
+        os.remove("/tmp/tdl_test.db")
     config_test = os.path.join(os.path.abspath("."), "config_test.yaml")
     data_test = os.path.join(os.path.abspath("."), "data_test.yaml")
     if os.path.exists(config_test):
@@ -115,6 +125,11 @@ def rest_app(conf: dict):
     app.hide_file_name = False
     app.caption_name_dict: dict = {}
     app.max_concurrent_transmissions: int = 1
+    throttle.reset()
+    set_download_state(DownloadState.Downloading)
+    media_downloader._QUEUE_RETRY_STATE.clear()  # pylint: disable=protected-access
+    media_downloader._processing_count = 0  # pylint: disable=protected-access
+    media_downloader._direct_queued_keys.clear()  # pylint: disable=protected-access
     app.web_host: str = "localhost"
     app.web_port: int = 5000
     app.config_file = "config_test.yaml"
@@ -332,6 +347,8 @@ class MockClient:
     async def download_media(self, *args, **kwargs):
         mock_message = args[0]
         if mock_message.id in [7, 8]:
+            raise pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired()
+        elif mock_message.id == 423:
             raise pyrogram.errors.exceptions.bad_request_400.BadRequest
         elif mock_message.id == 9:
             raise pyrogram.errors.exceptions.unauthorized_401.Unauthorized
@@ -359,6 +376,17 @@ class MediaDownloaderTestCase(unittest.TestCase):
         rest_app(MOCK_CONF)
 
     # @mock.patch("media_downloader.app.save_path", new=MOCK_DIR)
+    def test_resolve_dirname_saved_messages(self):
+        app.self_user_id = 839674808
+        message = mock.MagicMock()
+        message.chat.title = None
+        self.assertEqual(_resolve_dirname("me", message), "me")
+        self.assertEqual(_resolve_dirname(839674808, message), "me")
+        self.assertEqual(_resolve_dirname(-100123, message), "-100123")
+        message.chat.title = "My Channel"
+        self.assertEqual(_resolve_dirname(839674808, message), "My Channel")
+        app.self_user_id = None
+
     def test_get_media_meta(self):
         rest_app(MOCK_CONF)
         app.save_path = MOCK_DIR
@@ -845,6 +873,381 @@ class MediaDownloaderTestCase(unittest.TestCase):
         )
         self.assertEqual((DownloadStatus.FailedDownload, None), result)
 
+        # Generic BadRequest must not be mislabeled as file reference expiry
+        message = MockMessage(
+            id=423,
+            media=True,
+            video=MockVideo(
+                file_name="sample_video.mov",
+                mime_type="video/mov",
+            ),
+        )
+        result = self.loop.run_until_complete(
+            async_download_media(
+                client, message, ["video", "photo"], {"video": ["all"]}
+            )
+        )
+        self.assertEqual((DownloadStatus.FailedDownload, None), result)
+        self.assertTrue(
+            any(
+                "BadRequest" in str(call.args[0])
+                for call in mock_logger.error.call_args_list
+            )
+        )
+
+    @mock.patch("media_downloader.logger")
+    def test_download_media_fetch_failure(self, mock_logger):
+        rest_app(MOCK_CONF)
+        client = MockClient()
+        message = MockMessage(
+            id=424,
+            media=True,
+            video=MockVideo(
+                file_name="sample_video.mov",
+                mime_type="video/mov",
+            ),
+        )
+
+        async def failing_fetch(*args, **kwargs):
+            raise TimeoutError("session stuck")
+
+        with mock.patch("media_downloader.fetch_message", new=failing_fetch):
+            result = self.loop.run_until_complete(
+                async_download_media(
+                    client, message, ["video", "photo"], {"video": ["all"]}
+                )
+            )
+        self.assertEqual((DownloadStatus.FailedDownload, None), result)
+        mock_logger.error.assert_called()
+
+    def test_download_media_resumes_partial_file(self):
+        rest_app(MOCK_CONF)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.save_path = tmpdir
+            app.temp_save_path = os.path.join(tmpdir, "temp")
+            node = TaskNode(chat_id=-123)
+            message = MockMessage(
+                id=500,
+                media=True,
+                video=MockVideo(
+                    file_name="resume.mp4",
+                    mime_type="video/mp4",
+                    file_size=12,
+                ),
+            )
+            data = b"abcdefghijkl"
+            _, temp_file_name, _ = self.loop.run_until_complete(
+                _get_media_meta(-123, message, message.video, "video")
+            )
+            part_path = media_downloader._partial_path(temp_file_name)
+            os.makedirs(os.path.dirname(part_path), exist_ok=True)
+            with open(part_path, "wb") as fh:
+                fh.write(data[:6])
+
+            class ResumeClient:
+                def __init__(self):
+                    self.offsets = []
+
+                async def get_file(
+                    self, file_id, file_size, limit=0, offset=0, **kwargs
+                ):
+                    self.offsets.append(offset)
+                    start = offset * media_downloader.CHUNK_SIZE
+                    for idx in range(
+                        start, len(data), media_downloader.CHUNK_SIZE
+                    ):
+                        yield data[idx : idx + media_downloader.CHUNK_SIZE]
+
+            async def noop_progress(*args, **kwargs):
+                return None
+
+            client = ResumeClient()
+            with mock.patch.object(
+                media_downloader, "CHUNK_SIZE", new=4
+            ), mock.patch.object(
+                media_downloader.FileId,
+                "decode",
+                side_effect=lambda fid: mock.MagicMock(file_id=fid),
+            ), mock.patch(
+                "media_downloader.update_download_status",
+                new=noop_progress,
+            ):
+                status, result_path = self.loop.run_until_complete(
+                    download_media(
+                        client, message, ["video"], {"video": ["all"]}, node
+                    )
+                )
+            self.assertEqual(status, DownloadStatus.SuccessDownload)
+            self.assertEqual(client.offsets, [1])
+            self.assertTrue(result_path and result_path.endswith("500 - resume.mp4"))
+            with open(result_path, "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
+    def test_download_media_downgrades_invalid_partial(self):
+        rest_app(MOCK_CONF)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.save_path = tmpdir
+            app.temp_save_path = os.path.join(tmpdir, "temp")
+            node = TaskNode(chat_id=-123)
+            message = MockMessage(
+                id=502,
+                media=True,
+                video=MockVideo(
+                    file_name="downgrade.mp4",
+                    mime_type="video/mp4",
+                    file_size=12,
+                ),
+            )
+            data = b"abcdefghijkl"
+            _, temp_file_name, _ = self.loop.run_until_complete(
+                _get_media_meta(-123, message, message.video, "video")
+            )
+            part_path = media_downloader._partial_path(temp_file_name)
+            os.makedirs(os.path.dirname(part_path), exist_ok=True)
+            with open(part_path, "wb") as fh:
+                fh.write(data[:4])
+
+            class DowngradeClient:
+                def __init__(self):
+                    self.offsets = []
+
+                async def get_file(
+                    self, file_id, file_size, limit=0, offset=0, **kwargs
+                ):
+                    self.offsets.append(offset)
+                    if len(self.offsets) == 1:
+                        yield data[4:8]
+                        return
+                    start = offset * media_downloader.CHUNK_SIZE
+                    for idx in range(
+                        start, len(data), media_downloader.CHUNK_SIZE
+                    ):
+                        yield data[idx : idx + media_downloader.CHUNK_SIZE]
+
+            async def noop_progress(*args, **kwargs):
+                return None
+
+            client = DowngradeClient()
+            with mock.patch.object(
+                media_downloader, "CHUNK_SIZE", new=4
+            ), mock.patch.object(
+                media_downloader.FileId,
+                "decode",
+                side_effect=lambda fid: mock.MagicMock(file_id=fid),
+            ), mock.patch(
+                "media_downloader.update_download_status",
+                new=noop_progress,
+            ):
+                status, result_path = self.loop.run_until_complete(
+                    download_media(
+                        client, message, ["video"], {"video": ["all"]}, node
+                    )
+                )
+            self.assertEqual(status, DownloadStatus.SuccessDownload)
+            self.assertEqual(client.offsets, [1, 0])
+            self.assertTrue(result_path and result_path.endswith("502 - downgrade.mp4"))
+            with open(result_path, "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
+    def test_download_media_refreshes_reference_and_resumes(self):
+        rest_app(MOCK_CONF)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.save_path = tmpdir
+            app.temp_save_path = os.path.join(tmpdir, "temp")
+            node = TaskNode(chat_id=-123)
+            message = MockMessage(
+                id=501,
+                media=True,
+                video=MockVideo(
+                    file_name="refresh.mp4",
+                    mime_type="video/mp4",
+                    file_size=12,
+                ),
+            )
+            data = b"abcdefghijkl"
+            calls = []
+            fetch_count = {"n": 0}
+
+            class RefreshClient:
+                async def get_file(
+                    self, file_id, file_size, limit=0, offset=0, **kwargs
+                ):
+                    calls.append((file_id, offset))
+                    if len(calls) == 1:
+                        yield data[:4]
+                        raise pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired()
+                    start = offset * media_downloader.CHUNK_SIZE
+                    for idx in range(
+                        start, len(data), media_downloader.CHUNK_SIZE
+                    ):
+                        yield data[idx : idx + media_downloader.CHUNK_SIZE]
+
+            async def refresh_fetch(client, msg):
+                fetch_count["n"] += 1
+                if fetch_count["n"] > 1:
+                    msg.video.file_id = "VIDEO2"
+                return msg
+
+            async def noop_progress(*args, **kwargs):
+                return None
+
+            with mock.patch.object(
+                media_downloader, "CHUNK_SIZE", new=4
+            ), mock.patch.object(
+                media_downloader.FileId,
+                "decode",
+                side_effect=lambda fid: mock.MagicMock(file_id=fid),
+            ), mock.patch(
+                "media_downloader.fetch_message", new=refresh_fetch
+            ), mock.patch(
+                "media_downloader.update_download_status",
+                new=noop_progress,
+            ):
+                status, result_path = self.loop.run_until_complete(
+                    download_media(
+                        RefreshClient(),
+                        message,
+                        ["video"],
+                        {"video": ["all"]},
+                        node,
+                    )
+                )
+            self.assertEqual(status, DownloadStatus.SuccessDownload)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1], 0)
+            self.assertEqual(calls[1][1], 1)
+            self.assertEqual(calls[1][0].file_id, "VIDEO2")
+            self.assertGreaterEqual(fetch_count["n"], 2)
+            with open(result_path, "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
+    @mock.patch("media_downloader._mark_message_job_pending")
+    @mock.patch("media_downloader.logger")
+    def test_worker_cancel_requeues_current_job(
+        self, mock_logger, mock_mark_pending
+    ):
+        rest_app(MOCK_CONF)
+        app.is_running = True
+        node = TaskNode(chat_id=8654123)
+        message = MockMessage(
+            id=1001,
+            media=True,
+            video=MockVideo(file_name="x.mp4", mime_type="video/mp4"),
+        )
+        while not media_downloader.queue.empty():
+            media_downloader.queue.get_nowait()
+        media_downloader.queue.put_nowait((message, node))
+        started = asyncio.Event()
+
+        async def hanging_download(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(60)
+
+        async def run_worker():
+            with mock.patch(
+                "media_downloader.download_task", side_effect=hanging_download
+            ):
+                task = asyncio.create_task(worker(MockClient()))
+                await started.wait()
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        self.loop.run_until_complete(run_worker())
+        mock_mark_pending.assert_called_with(node, 1001, error="")
+        self.assertFalse(media_downloader.queue.empty())
+        requeued = media_downloader.queue.get_nowait()
+        self.assertEqual(requeued[0].id, 1001)
+
+    @mock.patch("media_downloader._finish_message_job")
+    @mock.patch("media_downloader.download_task")
+    @mock.patch("media_downloader.logger")
+    def test_worker_marks_failed_on_exception(
+        self, mock_logger, mock_download_task, mock_finish_job
+    ):
+        rest_app(MOCK_CONF)
+        app.is_running = True
+
+        async def boom(*args, **kwargs):
+            raise TimeoutError("session stuck")
+
+        mock_download_task.side_effect = boom
+        node = TaskNode(chat_id=8654123)
+        message = MockMessage(
+            id=999,
+            media=True,
+            video=MockVideo(file_name="x.mp4", mime_type="video/mp4"),
+        )
+        while not media_downloader.queue.empty():
+            media_downloader.queue.get_nowait()
+        media_downloader.queue.put_nowait((message, node))
+
+        async def run_worker():
+            task = asyncio.create_task(worker(MockClient()))
+            await asyncio.sleep(0.05)
+            app.is_running = False
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        self.loop.run_until_complete(run_worker())
+        mock_finish_job.assert_called_with(
+            node, 999, DownloadStatus.FailedDownload, error="session stuck"
+        )
+
+    @mock.patch("media_downloader.throttle.is_cooling_down", return_value=False)
+    @mock.patch("media_downloader._mark_job_pending")
+    @mock.patch("media_downloader._mark_job_failed")
+    @mock.patch("media_downloader._claim_next_pending_job")
+    @mock.patch("media_downloader.logger")
+    def test_pending_queue_retries_then_fails_on_fetch_error(
+        self, mock_logger, mock_claim, mock_mark_failed, mock_mark_pending, mock_cooling
+    ):
+        rest_app(MOCK_CONF)
+        app.is_running = True
+        job = {
+            "task_key": "msg:8654123:1000",
+            "payload": {
+                "chat_id": 8654123,
+                "message_id": 1000,
+                "task_type": "Download",
+            },
+        }
+        mock_claim.side_effect = [job] * media_downloader.QUEUE_RETRY_MAX + [None]
+
+        class FailingClient:
+            async def get_messages(self, *args, **kwargs):
+                raise TimeoutError("dc5 stuck")
+
+        real_sleep = asyncio.sleep
+
+        async def no_sleep(*args, **kwargs):
+            await real_sleep(0)
+
+        with mock.patch("media_downloader.asyncio.sleep", new=no_sleep):
+            async def run_loop():
+                task = asyncio.create_task(
+                    media_downloader.pending_queue_loop(FailingClient())
+                )
+                await real_sleep(0.05)
+                app.is_running = False
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            self.loop.run_until_complete(run_loop())
+        self.assertEqual(mock_mark_pending.call_count, media_downloader.QUEUE_RETRY_MAX - 1)
+        mock_mark_failed.assert_called_with(
+            "msg:8654123:1000",
+            "queue failed after retries: dc5 stuck",
+        )
+
     @mock.patch("media_downloader.HookClient", new=MockClient)
     @mock.patch("media_downloader.asyncio.Queue.put")
     def test_download_task(self, moc_put):
@@ -993,6 +1396,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
 
     @mock.patch("media_downloader.HookClient", new=MockClient)
     @mock.patch("media_downloader.RETRY_TIME_OUT", new=1)
+    @mock.patch("media_downloader.RETRY_BACKOFF_BASE", new=0)
     @mock.patch("media_downloader.logger")
     def test_main_with_bot(self, mock_logger):
         rest_app(MOCK_CONF)

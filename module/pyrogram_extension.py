@@ -53,7 +53,7 @@ with (Path(pyrogram.__file__).parent / "mime_types.txt").open(encoding="utf-8") 
     _mimetypes.readfp(_mime_types_file)
 # (chat_id, message_id) -> DownloadStatus，按条目数限制的 LRU 缓存
 _DOWNLOAD_CACHE_MAX_SIZE = 100_000
-_download_cache: "OrderedDict[Tuple[int, int], DownloadStatus]" = OrderedDict()
+_download_cache: "OrderedDict[Tuple[Union[int, str], int], DownloadStatus]" = OrderedDict()
 
 
 def reset_download_cache():
@@ -61,7 +61,9 @@ def reset_download_cache():
     _download_cache.clear()
 
 
-def _cache_download_status(key: Tuple[int, int], status: DownloadStatus) -> None:
+def _cache_download_status(
+    key: Tuple[Union[int, str], int], status: DownloadStatus
+) -> None:
     """Record download status in the bounded LRU cache"""
     _download_cache[key] = status
     _download_cache.move_to_end(key)
@@ -265,12 +267,16 @@ async def download_thumbnail(
                     thumbnail, file_name=unique_name
                 )
 
-                if os.path.getsize(thumbnail_file) == thumbnail.file_size:
+                thumbnail_size = getattr(thumbnail, "file_size", None)
+                if (
+                    thumbnail_size is None
+                    or os.path.getsize(thumbnail_file) == thumbnail_size
+                ):
                     break
 
                 raise ValueError(
                     f"Thumbnail file size is {os.path.getsize(thumbnail_file)}"
-                    f" bytes, actual {thumbnail.file_size}: {thumbnail_file}"
+                    f" bytes, actual {thumbnail_size}: {thumbnail_file}"
                 )
 
             except Exception as e:
@@ -324,7 +330,11 @@ async def upload_telegram_chat(
             except Exception as e:
                 logger.exception(f"Upload file {file_name} error: {e}")
             finally:
-                if file_name and app.after_upload_telegram_delete:
+                if (
+                    file_name
+                    and app.after_upload_telegram_delete
+                    and os.path.exists(file_name)
+                ):
                     os.remove(file_name)
 
             # forward text

@@ -76,7 +76,7 @@ class MysqlConfig:
             )
 
         try:
-            port = int(port_raw)
+            port = int(str(port_raw))
         except (TypeError, ValueError) as exc:
             raise DatabaseConfigError(f"mysql 端口无效: {port_raw!r}") from exc
 

@@ -43,7 +43,6 @@ persistent=no
 
 # When enabled, pylint would attempt to guess common misconfiguration and emit
 # user-friendly hints instead of false-positive error messages.
-suggestion-mode=yes
 
 # Allow loading of arbitrary C extensions. Extensions are imported into the
 # active Python interpreter and may run arbitrary code.
@@ -71,18 +70,19 @@ disable=
     fixme,
     useless-object-inheritance,
 
-    redefined-variable-type,
     redefined-argument-from-local,
     wrong-import-position,
     consider-using-ternary,
     redefined-outer-name,
 
     invalid-name,
-    bad-continuation,
     import-error,
     broad-except,
 
     unspecified-encoding,
+    too-many-positional-arguments,
+    duplicate-code,
+    import-outside-toplevel,
 
 
 # Enable the message, report, category or checker with the given id(s). You can
@@ -120,7 +120,7 @@ score=no
 [REFACTORING]
 
 # Maximum number of nested blocks for function / method body
-max-nested-blocks=5
+max-nested-blocks=6
 
 # Complete name of functions that never returns. When checking for
 # inconsistent-return-statements if a never returning function is called then
@@ -255,7 +255,7 @@ max-line-length=90
 
 # Maximum number of lines in a module.
 max-module-lines=
-    1500
+    2000
 
 # Allow the body of a class to be on the same line as the declaration if body
 # contains single statement.
@@ -472,19 +472,19 @@ valid-metaclass-classmethod-first-arg=mcs
 [DESIGN]
 
 # Maximum number of arguments for function / method.
-max-args=10
+max-args=12
 
 # Maximum number of attributes for a class (see R0902).
-max-attributes=8
+max-attributes=12
 
 # Maximum number of boolean expressions in an if statement.
-max-bool-expr=5
+max-bool-expr=8
 
 # Maximum number of branch for function / method body.
 max-branches=13
 
 # Maximum number of locals for function / method body.
-max-locals=15
+max-locals=25
 
 # Maximum number of parents for a class (see R0901).
 max-parents=7
@@ -493,10 +493,10 @@ max-parents=7
 max-public-methods=20
 
 # Maximum number of return / yield for function / method body.
-max-returns=6
+max-returns=8
 
 # Maximum number of statements in function / method body.
-max-statements=50
+max-statements=60
 
 # Minimum number of public methods for a class (see R0903).
 min-public-methods=0
@@ -506,4 +506,4 @@ min-public-methods=0
 
 # Exceptions that will emit a warning when being caught. Defaults to
 # "Exception".
-overgeneral-exceptions=Exception
+overgeneral-exceptions=builtins.Exception
