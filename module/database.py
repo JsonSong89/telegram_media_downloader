@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 
 from loguru import logger
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine, URL
+from sqlalchemy.engine import URL, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from module.models import Base
@@ -66,8 +66,10 @@ class MysqlConfig:
             "TDL_MYSQL_AUTO_MIGRATE", section.get("auto_migrate", True)
         )
 
-        configured = bool(section) or bool(env.get("TDL_MYSQL_URL")) or bool(
-            env.get("TDL_MYSQL_HOST")
+        configured = (
+            bool(section)
+            or bool(env.get("TDL_MYSQL_URL"))
+            or bool(env.get("TDL_MYSQL_HOST"))
         )
         if not configured:
             raise DatabaseConfigError(
@@ -120,14 +122,18 @@ class MysqlConfig:
 
     def safe_url(self) -> str:
         """Return URL string with password masked for logging."""
-        return URL.create(
-            "mysql+pymysql",
-            username=self.user,
-            password="***" if self.password else "",
-            host=self.host,
-            port=self.port,
-            database=self.database,
-        ).render_as_string(hide_password=False) if not self.url else self.url
+        return (
+            URL.create(
+                "mysql+pymysql",
+                username=self.user,
+                password="***" if self.password else "",
+                host=self.host,
+                port=self.port,
+                database=self.database,
+            ).render_as_string(hide_password=False)
+            if not self.url
+            else self.url
+        )
 
 
 class Database:

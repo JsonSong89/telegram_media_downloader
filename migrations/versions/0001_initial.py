@@ -117,14 +117,10 @@ def upgrade() -> None:
         sa.Column("source", sa.String(length=32), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "file_unique_id", name="uq_media_fingerprints_unique_id"
-        ),
+        sa.UniqueConstraint("file_unique_id", name="uq_media_fingerprints_unique_id"),
         **kwargs,
     )
-    op.create_index(
-        "ix_media_fingerprints_sha256", "media_fingerprints", ["sha256"]
-    )
+    op.create_index("ix_media_fingerprints_sha256", "media_fingerprints", ["sha256"])
     op.create_index(
         "ix_media_fingerprints_chat_msg",
         "media_fingerprints",
@@ -147,15 +143,9 @@ def downgrade() -> None:
     op.drop_index("ix_media_fingerprints_chat_msg", table_name="media_fingerprints")
     op.drop_index("ix_media_fingerprints_sha256", table_name="media_fingerprints")
     op.drop_table("media_fingerprints")
-    op.drop_index(
-        "ix_download_history_status_created", table_name="download_history"
-    )
-    op.drop_index(
-        "ix_download_history_chat_created", table_name="download_history"
-    )
-    op.drop_index(
-        "ix_download_history_file_unique_id", table_name="download_history"
-    )
+    op.drop_index("ix_download_history_status_created", table_name="download_history")
+    op.drop_index("ix_download_history_chat_created", table_name="download_history")
+    op.drop_index("ix_download_history_file_unique_id", table_name="download_history")
     op.drop_index("ix_download_history_task_id", table_name="download_history")
     op.drop_index("ix_download_history_status", table_name="download_history")
     op.drop_table("download_history")

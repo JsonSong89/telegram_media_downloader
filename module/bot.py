@@ -28,12 +28,6 @@ from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
 from module.notify import register_callback
-from module.task_store import (
-    next_task_key,
-    task_node_to_payload,
-    update_task_status,
-    upsert_task,
-)
 from module.pyrogram_extension import (
     check_user_permission,
     get_utf16_length,
@@ -44,6 +38,12 @@ from module.pyrogram_extension import (
     retry,
     set_meta_data,
     upload_telegram_chat_message,
+)
+from module.task_store import (
+    next_task_key,
+    task_node_to_payload,
+    update_task_status,
+    upsert_task,
 )
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
@@ -242,9 +242,7 @@ class DownloadBot:
             ),
             types.BotCommand("add_ad", _t("Add advertisement filter")),
             types.BotCommand("remove_ad", _t("Remove advertisement filter")),
-            types.BotCommand(
-                "add_replace_ad", _t("Add replace advertisement filter")
-            ),
+            types.BotCommand("add_replace_ad", _t("Add replace advertisement filter")),
             types.BotCommand(
                 "remove_replace_ad", _t("Remove replace advertisement filter")
             ),
@@ -258,9 +256,7 @@ class DownloadBot:
         self.add_download_task = add_download_task
         self.download_chat_task = download_chat_task
         try:
-            self.client.add_handler(
-                MessageHandler(listen_forward_event_handler)
-            )
+            self.client.add_handler(MessageHandler(listen_forward_event_handler))
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"注册 listen_forward 事件处理器失败: {e}")
         register_callback(_tg_notify_callback)
@@ -767,9 +763,7 @@ def select_caption_entities(entities, start_offset: int, end_offset: int):
     for entity in entities or []:
         cur_start_offset = entity.offset
         cur_end_offset = entity.offset + entity.length
-        if _entity_overlaps(
-            cur_start_offset, cur_end_offset, start_offset, end_offset
-        ):
+        if _entity_overlaps(cur_start_offset, cur_end_offset, start_offset, end_offset):
             selected.append(entity)
     selected.sort(key=lambda x: x.offset)
     return selected

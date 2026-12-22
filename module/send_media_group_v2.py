@@ -1,4 +1,5 @@
 """send media group"""
+
 import logging
 import os
 import re
@@ -10,6 +11,7 @@ from pyrogram import raw, types, utils
 from pyrogram.file_id import FileType
 
 log = logging.getLogger(__name__)
+
 
 # pylint: disable = R0915, R0902, R0912
 async def cache_media(
@@ -407,18 +409,22 @@ async def send_media_group_v2(
     reply_to = None
     if reply_to_story_id:
         reply_to = raw.types.InputReplyToStory(
-            peer=await client.resolve_peer(reply_to_chat_id)
-            if reply_to_chat_id
-            else await client.resolve_peer(chat_id),
+            peer=(
+                await client.resolve_peer(reply_to_chat_id)
+                if reply_to_chat_id
+                else await client.resolve_peer(chat_id)
+            ),
             story_id=reply_to_story_id,
         )
     elif reply_to_message_id:
         reply_to = raw.types.InputReplyToMessage(
             reply_to_msg_id=reply_to_message_id,
             top_msg_id=message_thread_id,
-            reply_to_peer_id=await client.resolve_peer(reply_to_chat_id)
-            if reply_to_chat_id
-            else None,
+            reply_to_peer_id=(
+                await client.resolve_peer(reply_to_chat_id)
+                if reply_to_chat_id
+                else None
+            ),
             quote_text=quote_text,
             quote_entities=quote_entities,
             quote_offset=quote_offset,

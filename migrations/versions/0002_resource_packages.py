@@ -68,9 +68,7 @@ def upgrade() -> None:
         **kwargs,
     )
     op.create_index("ix_package_items_package_id", "package_items", ["package_id"])
-    op.create_index(
-        "ix_package_items_unique_id", "package_items", ["file_unique_id"]
-    )
+    op.create_index("ix_package_items_unique_id", "package_items", ["file_unique_id"])
 
     op.create_table(
         "scan_state",

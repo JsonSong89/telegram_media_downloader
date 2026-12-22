@@ -1,4 +1,5 @@
 """Downloads media from telegram."""
+
 import asyncio
 import logging
 import os
@@ -15,23 +16,6 @@ from rich.logging import RichHandler
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
 from module.database import DatabaseError, get_database, init_database
-from module.repository import (
-    add_fingerprint,
-    has_fingerprint,
-    mark_package_items_downloaded,
-    record_download_history,
-)
-from module.notify import notify
-from module.throttle import throttle
-from module.task_store import (
-    claim_pending_message_jobs,
-    get_task_status,
-    payload_to_task_node,
-    reset_interrupted_tasks,
-    task_node_to_payload,
-    update_task_status,
-    upsert_task,
-)
 from module.download_stat import (
     DownloadState,
     get_download_state,
@@ -40,6 +24,7 @@ from module.download_stat import (
 )
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
+from module.notify import notify
 from module.pyrogram_extension import (
     HookClient,
     fetch_message,
@@ -51,6 +36,22 @@ from module.pyrogram_extension import (
     update_cloud_upload_stat,
     upload_telegram_chat,
 )
+from module.repository import (
+    add_fingerprint,
+    has_fingerprint,
+    mark_package_items_downloaded,
+    record_download_history,
+)
+from module.task_store import (
+    claim_pending_message_jobs,
+    get_task_status,
+    payload_to_task_node,
+    reset_interrupted_tasks,
+    task_node_to_payload,
+    update_task_status,
+    upsert_task,
+)
+from module.throttle import throttle
 from module.web import init_web
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
@@ -126,9 +127,7 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
         except OSError:
             if os.path.exists(download_path):
                 os.remove(download_path)
-        raise _PartialMediaInvalidError(
-            f"size mismatch: {download_size}/{media_size}"
-        )
+        raise _PartialMediaInvalidError(f"size mismatch: {download_size}/{media_size}")
 
 
 def _move_to_download_path(temp_download_path: str, download_path: str):
@@ -279,9 +278,7 @@ async def _stream_media_to_temp(
         )
 
     with open(part_path, "ab" if existing else "wb") as file:
-        async for chunk in client.get_file(
-            file_id_obj, media_size, 0, offset_chunks
-        ):
+        async for chunk in client.get_file(file_id_obj, media_size, 0, offset_chunks):
             if skip:
                 chunk = chunk[skip:]
                 skip = 0
@@ -301,9 +298,7 @@ async def _stream_media_to_temp(
             )
 
     if media_size and written != media_size:
-        raise _PartialMediaInvalidError(
-            f"incomplete download: {written}/{media_size}"
-        )
+        raise _PartialMediaInvalidError(f"incomplete download: {written}/{media_size}")
     return part_path
 
 
@@ -407,9 +402,7 @@ def _finish_message_job(
     except DatabaseError:
         return
     task_status = _task_status_from_download(status)
-    error_text = (
-        "" if status is not DownloadStatus.FailedDownload else (error or "")
-    )
+    error_text = "" if status is not DownloadStatus.FailedDownload else (error or "")
     try:
         with database.session() as session:
             update_task_status(
@@ -450,9 +443,7 @@ def _claim_next_pending_job(exclude_keys: Optional[List[str]] = None):
     except DatabaseError:
         return None
     with database.session() as session:
-        rows = claim_pending_message_jobs(
-            session, limit=1, exclude_keys=exclude_keys
-        )
+        rows = claim_pending_message_jobs(session, limit=1, exclude_keys=exclude_keys)
         if not rows:
             return None
         return {
@@ -534,9 +525,7 @@ async def pending_queue_loop(client: pyrogram.client.Client):
                 retry_count = _QUEUE_RETRY_STATE.get(task_key, (0, 0))[0] + 1
                 if retry_count >= QUEUE_RETRY_MAX:
                     _QUEUE_RETRY_STATE.pop(task_key, None)
-                    _mark_job_failed(
-                        task_key, f"queue failed after retries: {job_exc}"
-                    )
+                    _mark_job_failed(task_key, f"queue failed after retries: {job_exc}")
                 else:
                     delay = min(QUEUE_RETRY_BASE**retry_count, 60)
                     _QUEUE_RETRY_STATE[task_key] = (
@@ -1543,9 +1532,7 @@ def main():
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
         app.loop.run_until_complete(start_server(client))
-        me = getattr(client, "me", None) or app.loop.run_until_complete(
-            client.get_me()
-        )
+        me = getattr(client, "me", None) or app.loop.run_until_complete(client.get_me())
         app.self_user_id = getattr(me, "id", None)
         app.load_state_from_database()
         app.client = client

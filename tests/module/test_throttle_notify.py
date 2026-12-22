@@ -25,11 +25,11 @@ class ThrottleTestCase(unittest.TestCase):
         self.assertIsNone(self.state.record_speed(300 * 1024, now=0))
         self.assertIsNone(self.state.record_speed(100 * 1024, now=1))
         self.assertIsNone(self.state.record_speed(100 * 1024, now=100))
-        self.assertEqual(
-            self.state.record_speed(100 * 1024, now=121), "speed_limited"
-        )
+        self.assertEqual(self.state.record_speed(100 * 1024, now=121), "speed_limited")
         self.assertIsNone(self.state.record_speed(100 * 1024, now=122))
-        self.assertEqual(self.state.record_speed(500 * 1024, now=123), "speed_recovered")
+        self.assertEqual(
+            self.state.record_speed(500 * 1024, now=123), "speed_recovered"
+        )
         self.assertFalse(self.state.speed_limited)
 
     def test_global_throttle_reset(self):

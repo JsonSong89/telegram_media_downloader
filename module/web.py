@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -12,8 +13,6 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import urlparse
-
-import json
 
 from flask import (
     Flask,
@@ -32,6 +31,13 @@ from sqlalchemy import func, select
 import utils
 from module.app import Application
 from module.database import DatabaseError, get_database
+from module.download_stat import (
+    DownloadState,
+    get_download_result,
+    get_download_state,
+    get_total_download_speed,
+    set_download_state,
+)
 from module.models import MediaFingerprint, Package, Task
 from module.repository import (
     count_package_items,
@@ -52,13 +58,6 @@ from module.repository import (
 from module.scanner import scan_chat_package
 from module.task_store import requeue_failed_message_jobs
 from module.throttle import throttle
-from module.download_stat import (
-    DownloadState,
-    get_download_result,
-    get_download_state,
-    get_total_download_speed,
-    set_download_state,
-)
 from utils.crypto import AesBase64
 from utils.format import format_byte
 
@@ -86,6 +85,8 @@ def _unauthorized_handler():
     if request.path.startswith("/api/"):
         return jsonify({"error": "unauthorized"}), 401
     return redirect(url_for("login", next=request.path))
+
+
 web_login_users: dict = {}
 deAesCrypt = AesBase64("1234123412ABCDEF", "ABCDEF1234123412")
 _app: Optional[Application] = None
@@ -328,11 +329,11 @@ def get_download_list():
                 + '", "filename":"'
                 + os.path.basename(value["file_name"])
                 + '", "total_size":"'
-                + f'{format_byte(total_size)}'
+                + f"{format_byte(total_size)}"
                 + '" ,"download_progress":"'
             )
             result += (
-                f'{progress}'
+                f"{progress}"
                 + '" ,"download_speed":"'
                 + download_speed
                 + '" ,"status":"'
@@ -412,9 +413,7 @@ def api_tasks():
                 filters.append(Task.chat_id == chat_id)
             stmt = select(Task).where(*filters)
             total = (
-                session.scalar(
-                    select(func.count()).select_from(Task).where(*filters)
-                )
+                session.scalar(select(func.count()).select_from(Task).where(*filters))
                 or 0
             )
             stmt = stmt.order_by(Task.created_at.desc()).limit(limit).offset(offset)
@@ -431,15 +430,15 @@ def api_tasks():
                     "failed_count": row.failed_count,
                     "skipped_count": row.skipped_count,
                     "error": row.error,
-                    "created_at": row.created_at.isoformat()
-                    if row.created_at
-                    else None,
-                    "updated_at": row.updated_at.isoformat()
-                    if row.updated_at
-                    else None,
-                    "finished_at": row.finished_at.isoformat()
-                    if row.finished_at
-                    else None,
+                    "created_at": (
+                        row.created_at.isoformat() if row.created_at else None
+                    ),
+                    "updated_at": (
+                        row.updated_at.isoformat() if row.updated_at else None
+                    ),
+                    "finished_at": (
+                        row.finished_at.isoformat() if row.finished_at else None
+                    ),
                 }
                 for row in session.scalars(stmt).all()
             ]
@@ -497,12 +496,12 @@ def api_history():
                     "error": row.error,
                     "task_id": row.task_id,
                     "local_path": row.local_path,
-                    "created_at": row.created_at.isoformat()
-                    if row.created_at
-                    else None,
-                    "finished_at": row.finished_at.isoformat()
-                    if row.finished_at
-                    else None,
+                    "created_at": (
+                        row.created_at.isoformat() if row.created_at else None
+                    ),
+                    "finished_at": (
+                        row.finished_at.isoformat() if row.finished_at else None
+                    ),
                 }
                 for row in rows
             ]
@@ -631,9 +630,7 @@ def api_events():
             yield f"data: {json.dumps(payload)}\n\n"
             time.sleep(2)
 
-    return Response(
-        stream_with_context(_generate()), mimetype="text/event-stream"
-    )
+    return Response(stream_with_context(_generate()), mimetype="text/event-stream")
 
 
 @_flask_app.route("/app")
@@ -662,9 +659,9 @@ def api_downloads():
                     "file_name": value.get("file_name"),
                     "total_size": total_size,
                     "down_byte": down_byte,
-                    "progress": round(down_byte / total_size * 100, 1)
-                    if total_size
-                    else 0,
+                    "progress": (
+                        round(down_byte / total_size * 100, 1) if total_size else 0
+                    ),
                     "download_speed": value.get("download_speed", 0),
                     "status": value.get("status", "downloading"),
                     "task_id": value.get("task_id"),
@@ -726,9 +723,9 @@ def api_packages():
                     "total_items": row.total_items,
                     "total_size": row.total_size,
                     "status": row.status,
-                    "updated_at": row.updated_at.isoformat()
-                    if row.updated_at
-                    else None,
+                    "updated_at": (
+                        row.updated_at.isoformat() if row.updated_at else None
+                    ),
                 }
                 for row in rows
             ]
@@ -915,9 +912,7 @@ def api_package_items(package_id):
     has_more = len(items) > limit
     items = items[:limit]
     next_cursor = items[-1]["message_id"] if has_more and items else None
-    missing_ids = [
-        item["message_id"] for item in items if item["message_date"] is None
-    ]
+    missing_ids = [item["message_id"] for item in items if item["message_date"] is None]
     backfilling = False
     if missing_ids:
         backfilling = _schedule_package_date_backfill(package_id)
@@ -963,9 +958,7 @@ def api_package_detail(package_id):
         return jsonify({"error": str(exc)}), 503
 
 
-@_flask_app.route(
-    "/api/packages/<int:package_id>/backfill-dates", methods=["POST"]
-)
+@_flask_app.route("/api/packages/<int:package_id>/backfill-dates", methods=["POST"])
 @login_required
 def api_package_backfill_dates(package_id):
     """Schedule background backfill of missing message dates."""
@@ -987,9 +980,7 @@ def api_package_prune(package_id):
     data = request.get_json(silent=True) or {}
     try:
         min_id = (
-            int(data.get("min_id"))
-            if data.get("min_id") not in (None, "")
-            else None
+            int(data.get("min_id")) if data.get("min_id") not in (None, "") else None
         )
         keep_last = (
             int(data.get("keep_last"))

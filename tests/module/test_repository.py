@@ -80,9 +80,7 @@ class RepositoryTestCase(unittest.TestCase):
             self.assertEqual(row.file_size, 100)
         # later skip/fail must not overwrite a success record
         with self.database.session() as session:
-            record_download_history(
-                session, chat_id=1, message_id=10, status="skipped"
-            )
+            record_download_history(session, chat_id=1, message_id=10, status="skipped")
         with self.database.session() as session:
             row = session.query(DownloadHistory).one()
             self.assertEqual(row.status, "success")
@@ -136,7 +134,9 @@ class RepositoryTestCase(unittest.TestCase):
         dumped = config_path.read_text(encoding="utf-8")
         self.assertNotIn("last_read_message_id", dumped)
         self.assertNotIn("ids_to_retry", dumped)
-        from module.database import get_database  # pylint: disable=import-outside-toplevel
+        from module.database import (
+            get_database,  # pylint: disable=import-outside-toplevel
+        )
 
         with get_database().session() as session:
             progress = load_chat_progress(session)
@@ -178,7 +178,9 @@ class RepositoryTestCase(unittest.TestCase):
         app.chat_download_config["me"].last_read_message_id = 77
         app.chat_download_config["me"].ids_to_retry = [9]
         app.update_config(True)
-        from module.database import get_database  # pylint: disable=import-outside-toplevel
+        from module.database import (
+            get_database,  # pylint: disable=import-outside-toplevel
+        )
 
         with get_database().session() as session:
             progress = load_chat_progress(session)

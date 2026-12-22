@@ -53,10 +53,8 @@ def format_byte(size: float, dot=2):
     elif math.pow(1024, 12) <= size:
         human_size = str(round(size / math.pow(1024, 12), dot)) + "CB"
     else:
-        raise ValueError(
-            f'format_byte() takes number than or equal to 0, " \
-            " but less than 0 given. {size}'
-        )
+        raise ValueError(f'format_byte() takes number than or equal to 0, " \
+            " but less than 0 given. {size}')
     return human_size
 
 

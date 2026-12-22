@@ -9,12 +9,7 @@ from loguru import logger
 from ruamel import yaml
 from sqlalchemy.orm import Session
 
-from module.database import (
-    DatabaseError,
-    MysqlConfig,
-    init_database,
-    reset_database,
-)
+from module.database import DatabaseError, MysqlConfig, init_database, reset_database
 from module.models import ChatProgress
 
 _yaml = yaml.YAML()
@@ -110,12 +105,9 @@ def migrate_yaml_state(
             new_last_read = max(
                 row.last_read_message_id or 0, entry["last_read_message_id"]
             )
-            new_retry = sorted(
-                set(row.ids_to_retry or []) | set(retry_ids)
-            )
-            if (
-                new_last_read == row.last_read_message_id
-                and new_retry == (row.ids_to_retry or [])
+            new_retry = sorted(set(row.ids_to_retry or []) | set(retry_ids))
+            if new_last_read == row.last_read_message_id and new_retry == (
+                row.ids_to_retry or []
             ):
                 stats.unchanged += 1
                 continue

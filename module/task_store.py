@@ -161,9 +161,7 @@ def requeue_failed_message_jobs(
 def get_task_status(session: Session, task_key: str) -> Optional[str]:
     """Return persisted task status for a task_key."""
     session.flush()
-    return session.scalars(
-        select(Task.status).where(Task.task_key == task_key)
-    ).first()
+    return session.scalars(select(Task.status).where(Task.task_key == task_key)).first()
 
 
 def claim_pending_message_jobs(

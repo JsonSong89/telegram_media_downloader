@@ -8,12 +8,12 @@ from unittest import mock
 import module.web as web_module
 from module.app import Application
 from module.database import MysqlConfig, init_database, reset_database
-from module.models import DownloadHistory, MediaFingerprint, Task
 from module.download_stat import (
     DownloadState,
     _download_result,
     set_download_result_status,
 )
+from module.models import DownloadHistory, MediaFingerprint, Task
 from module.throttle import throttle
 
 
@@ -122,9 +122,7 @@ class WebApiTestCase(unittest.TestCase):
                     status="failed",
                 )
             )
-        resp = self.client.get(
-            "/api/tasks?status=failed&task_type=download_message"
-        )
+        resp = self.client.get("/api/tasks?status=failed&task_type=download_message")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         items = body["items"]
@@ -141,10 +139,7 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["requeued"], 1)
         with self.database.session() as session:
-            rows = {
-                row.task_key: row
-                for row in session.query(Task).all()
-            }
+            rows = {row.task_key: row for row in session.query(Task).all()}
         self.assertEqual(rows["msg:123:1"].status, "pending")
         self.assertEqual(rows["msg:123:2"].status, "pending")
         self.assertIsNone(rows["msg:123:1"].error)
@@ -252,8 +247,12 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_login_rate_limit(self):
-        web_module._flask_app.config["LOGIN_DISABLED"] = False  # pylint: disable=protected-access
-        web_module.web_login_users = {"root": "sha256:" + "0" * 64}  # pylint: disable=protected-access
+        web_module._flask_app.config["LOGIN_DISABLED"] = (
+            False  # pylint: disable=protected-access
+        )
+        web_module.web_login_users = {
+            "root": "sha256:" + "0" * 64
+        }  # pylint: disable=protected-access
         encrypted = web_module.deAesCrypt.encrypt("bad").decode()
         for _ in range(5):
             resp = self.client.post("/login", data={"password": encrypted})

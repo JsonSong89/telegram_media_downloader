@@ -4,8 +4,8 @@ import asyncio
 import os
 import time
 from asyncio import Lock
-from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -17,8 +17,8 @@ from ruamel import yaml
 from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.database import DatabaseError, MysqlConfig, get_database
 from module.filter import Filter
-from module.repository import load_chat_progress, save_chat_progress
 from module.language import Language, set_language
+from module.repository import load_chat_progress, save_chat_progress
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -610,12 +610,12 @@ class Application:
             for item in chat:
                 if "chat_id" in item:
                     self.chat_download_config[item["chat_id"]] = ChatDownloadConfig()
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].last_read_message_id = item.get("last_read_message_id", 0)
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].download_filter = item.get("download_filter", "")
+                    self.chat_download_config[item["chat_id"]].last_read_message_id = (
+                        item.get("last_read_message_id", 0)
+                    )
+                    self.chat_download_config[item["chat_id"]].download_filter = (
+                        item.get("download_filter", "")
+                    )
                     self.chat_download_config[
                         item["chat_id"]
                     ].upload_telegram_chat_id = item.get(
@@ -651,9 +651,9 @@ class Application:
             ]
 
             if download_filter_dict and self._chat_id in download_filter_dict:
-                self.chat_download_config[
-                    self._chat_id
-                ].download_filter = download_filter_dict[self._chat_id]
+                self.chat_download_config[self._chat_id].download_filter = (
+                    download_filter_dict[self._chat_id]
+                )
                 self.config["chat"][0]["download_filter"] = download_filter_dict[
                     self._chat_id
                 ]

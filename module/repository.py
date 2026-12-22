@@ -3,7 +3,9 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import and_, delete as sa_delete, func, or_, select
+from sqlalchemy import and_
+from sqlalchemy import delete as sa_delete
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from module.models import (
@@ -451,8 +453,14 @@ def count_package_items(
     exclude_types=None,
 ) -> int:
     """Count package items matching filters."""
-    stmt = select(func.count()).select_from(PackageItem).where(
-        *_package_items_filters(package_id, keyword, downloaded, types, exclude_types)
+    stmt = (
+        select(func.count())
+        .select_from(PackageItem)
+        .where(
+            *_package_items_filters(
+                package_id, keyword, downloaded, types, exclude_types
+            )
+        )
     )
     return int(session.scalar(stmt) or 0)
 
@@ -572,9 +580,7 @@ def update_scan_state(
 ) -> "ScanState":
     """Upsert per-chat scan cursor/status."""
     session.flush()
-    row = session.scalars(
-        select(ScanState).where(ScanState.chat_id == chat_id)
-    ).first()
+    row = session.scalars(select(ScanState).where(ScanState.chat_id == chat_id)).first()
     if row is None:
         row = ScanState(chat_id=chat_id, last_scanned_message_id=0, status="idle")
         session.add(row)
@@ -591,9 +597,7 @@ def update_scan_state(
 
 def get_scan_state(session: Session, chat_id: int) -> Optional[dict]:
     """Return scan state dict for a chat."""
-    row = session.scalars(
-        select(ScanState).where(ScanState.chat_id == chat_id)
-    ).first()
+    row = session.scalars(select(ScanState).where(ScanState.chat_id == chat_id)).first()
     if row is None:
         return None
     return {

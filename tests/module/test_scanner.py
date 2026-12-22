@@ -28,17 +28,13 @@ async def _fake_history(client, chat_id, **kwargs):
     yield SimpleNamespace(
         id=1,
         date=datetime(2026, 1, 2, 3, 4, 5),
-        video=SimpleNamespace(
-            file_name="a.mp4", file_size=100, file_unique_id="u1"
-        ),
+        video=SimpleNamespace(file_name="a.mp4", file_size=100, file_unique_id="u1"),
     )
     yield SimpleNamespace(id=2, text="no media")
     yield SimpleNamespace(
         id=3,
         date=datetime(2026, 2, 3, 4, 5, 6),
-        photo=SimpleNamespace(
-            file_name=None, file_size=50, file_unique_id="u2"
-        ),
+        photo=SimpleNamespace(file_name=None, file_size=50, file_unique_id="u2"),
     )
 
 
@@ -70,7 +66,9 @@ class ScannerTestCase(unittest.TestCase):
         self.assertIsNone(extract_message_media(SimpleNamespace()))
 
     def test_scan_chat_package_and_incremental(self):
-        client = SimpleNamespace(get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A")))
+        client = SimpleNamespace(
+            get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A"))
+        )
         with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
             result = asyncio.run(
                 scan_chat_package(client, 123, limit=10, incremental=False)
@@ -95,9 +93,7 @@ class ScannerTestCase(unittest.TestCase):
         )
         with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
             result = asyncio.run(
-                scan_chat_package(
-                    client, 456, incremental=False, min_id=3, max_id=3
-                )
+                scan_chat_package(client, 456, incremental=False, min_id=3, max_id=3)
             )
         self.assertEqual(result["scanned"], 1)
         self.assertEqual(result["indexed"], 1)
@@ -142,10 +138,9 @@ class ScannerTestCase(unittest.TestCase):
                 )
             package_id = pkg.id
         with self.database.session() as session:
+
             def mids(**kwargs):
-                rows = get_package_items(
-                    session, package_id, order="asc", **kwargs
-                )
+                rows = get_package_items(session, package_id, order="asc", **kwargs)
                 return [row.message_id for row in rows]
 
             self.assertEqual(mids(types=["video"]), [1])
@@ -157,13 +152,9 @@ class ScannerTestCase(unittest.TestCase):
                 mids(exclude_types=["image", "archive"]),
                 [1, 4, 5, 6, 7, 8],
             )
+            self.assertEqual(mids(types=["document"], exclude_types=["archive"]), [4])
             self.assertEqual(
-                mids(types=["document"], exclude_types=["archive"]), [4]
-            )
-            self.assertEqual(
-                count_package_items(
-                    session, package_id, exclude_types="image,archive"
-                ),
+                count_package_items(session, package_id, exclude_types="image,archive"),
                 6,
             )
 
@@ -198,8 +189,12 @@ class ScannerTestCase(unittest.TestCase):
         app.client = None
         app.loop = mock.MagicMock()
         web_module._app = app  # pylint: disable=protected-access
-        web_module._flask_app.config["LOGIN_DISABLED"] = True  # pylint: disable=protected-access
-        web_module._flask_app.config["TESTING"] = True  # pylint: disable=protected-access
+        web_module._flask_app.config["LOGIN_DISABLED"] = (
+            True  # pylint: disable=protected-access
+        )
+        web_module._flask_app.config["TESTING"] = (
+            True  # pylint: disable=protected-access
+        )
         try:
             flask_client = web_module.get_flask_app().test_client()
             package_id = flask_client.get("/api/packages?chat_id=123").get_json()[
@@ -219,9 +214,7 @@ class ScannerTestCase(unittest.TestCase):
             page2 = resp.get_json()
             self.assertEqual(page2["items"][0]["message_id"], 3)
             self.assertFalse(page2["has_more"])
-            resp = flask_client.get(
-                f"/api/packages/{package_id}/items?order=desc"
-            )
+            resp = flask_client.get(f"/api/packages/{package_id}/items?order=desc")
             self.assertEqual(resp.get_json()["items"][0]["message_id"], 3)
             resp = flask_client.patch(
                 f"/api/packages/{package_id}",
@@ -236,19 +229,15 @@ class ScannerTestCase(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.get_json()["deleted_items"], 1)
             self.assertEqual(resp.get_json()["total_items"], 1)
-            items = flask_client.get(
-                f"/api/packages/{package_id}/items"
-            ).get_json()["items"]
+            items = flask_client.get(f"/api/packages/{package_id}/items").get_json()[
+                "items"
+            ]
             self.assertEqual(len(items), 1)
             item_id = items[0]["id"]
-            resp = flask_client.delete(
-                f"/api/packages/{package_id}/items/{item_id}"
-            )
+            resp = flask_client.delete(f"/api/packages/{package_id}/items/{item_id}")
             self.assertEqual(resp.status_code, 200)
             self.assertTrue(resp.get_json()["deleted"])
-            resp = flask_client.post(
-                f"/api/packages/{package_id}/prune", json={}
-            )
+            resp = flask_client.post(f"/api/packages/{package_id}/prune", json={})
             self.assertEqual(resp.status_code, 400)
             resp = flask_client.delete(f"/api/packages/{package_id}")
             self.assertEqual(resp.status_code, 200)
@@ -259,15 +248,21 @@ class ScannerTestCase(unittest.TestCase):
             web_module._app = None  # pylint: disable=protected-access
 
     def test_web_packages_endpoint(self):
-        client = SimpleNamespace(get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A")))
+        client = SimpleNamespace(
+            get_chat=mock.AsyncMock(return_value=SimpleNamespace(title="频道A"))
+        )
         with mock.patch("module.scanner.get_chat_history_v2", new=_fake_history):
             asyncio.run(scan_chat_package(client, 123, incremental=False))
         app = SimpleNamespace()
         app.client = object()
         app.loop = mock.MagicMock()
         web_module._app = app  # pylint: disable=protected-access
-        web_module._flask_app.config["LOGIN_DISABLED"] = True  # pylint: disable=protected-access
-        web_module._flask_app.config["TESTING"] = True  # pylint: disable=protected-access
+        web_module._flask_app.config["LOGIN_DISABLED"] = (
+            True  # pylint: disable=protected-access
+        )
+        web_module._flask_app.config["TESTING"] = (
+            True  # pylint: disable=protected-access
+        )
         try:
             flask_client = web_module.get_flask_app().test_client()
             resp = flask_client.get("/api/packages?chat_id=123")
@@ -295,23 +290,21 @@ class ScannerTestCase(unittest.TestCase):
             filtered = resp.get_json()
             self.assertEqual(filtered["total"], 1)
             self.assertEqual(filtered["items"][0]["media_type"], "video")
-            resp = flask_client.get(
-                f"/api/packages/{package_id}/items?types=image"
-            )
+            resp = flask_client.get(f"/api/packages/{package_id}/items?types=image")
             filtered = resp.get_json()
             self.assertEqual(filtered["total"], 1)
             self.assertEqual(filtered["items"][0]["media_type"], "photo")
+
             def _run_detail(coro, timeout=10):
                 coro.close()
                 return _FakeMessage()
 
             with mock.patch("module.web._run_on_app_loop", side_effect=_run_detail):
-                resp = flask_client.get(
-                    f"/api/packages/{package_id}/items/{item_id}"
-                )
+                resp = flask_client.get(f"/api/packages/{package_id}/items/{item_id}")
             self.assertEqual(resp.status_code, 200)
             detail = resp.get_json()
             self.assertEqual(detail["telegram_message"]["id"], 1)
+
             def _run_one(coro, timeout=10):
                 coro.close()
                 return 1
@@ -322,6 +315,7 @@ class ScannerTestCase(unittest.TestCase):
                 )
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.get_json()["queued"], 1)
+
             def _run_two(coro, timeout=10):
                 coro.close()
                 return 2
@@ -332,14 +326,13 @@ class ScannerTestCase(unittest.TestCase):
                 )
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.get_json()["queued"], 2)
-            resp = flask_client.get(
-                f"/api/packages/{package_id}/items/999999"
-            )
+            resp = flask_client.get(f"/api/packages/{package_id}/items/999999")
             self.assertEqual(resp.status_code, 404)
             resp = flask_client.get("/api/scan-state?chat_id=123")
             self.assertEqual(resp.get_json()["state"]["last_scanned_message_id"], 3)
             resp = flask_client.post(
-                "/api/keyword-rules", json={"group_name": "g", "include_keywords": ["a"]}
+                "/api/keyword-rules",
+                json={"group_name": "g", "include_keywords": ["a"]},
             )
             self.assertEqual(resp.status_code, 200)
             rule_id = resp.get_json()["id"]

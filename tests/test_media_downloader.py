@@ -1,4 +1,5 @@
 """Unittest module for media downloader."""
+
 import asyncio
 import os
 import platform
@@ -32,12 +33,12 @@ from module.app import Application, DownloadStatus, TaskNode
 from module.cloud_drive import CloudDriveConfig
 from module.database import reset_database
 from module.download_stat import DownloadState, set_download_state
-from module.throttle import throttle
 from module.pyrogram_extension import (
     get_extension,
     record_download_status,
     reset_download_cache,
 )
+from module.throttle import throttle
 
 from .test_common import (
     Chat,
@@ -953,9 +954,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
                 ):
                     self.offsets.append(offset)
                     start = offset * media_downloader.CHUNK_SIZE
-                    for idx in range(
-                        start, len(data), media_downloader.CHUNK_SIZE
-                    ):
+                    for idx in range(start, len(data), media_downloader.CHUNK_SIZE):
                         yield data[idx : idx + media_downloader.CHUNK_SIZE]
 
             async def noop_progress(*args, **kwargs):
@@ -973,9 +972,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
                 new=noop_progress,
             ):
                 status, result_path = self.loop.run_until_complete(
-                    download_media(
-                        client, message, ["video"], {"video": ["all"]}, node
-                    )
+                    download_media(client, message, ["video"], {"video": ["all"]}, node)
                 )
             self.assertEqual(status, DownloadStatus.SuccessDownload)
             self.assertEqual(client.offsets, [1])
@@ -1019,9 +1016,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
                         yield data[4:8]
                         return
                     start = offset * media_downloader.CHUNK_SIZE
-                    for idx in range(
-                        start, len(data), media_downloader.CHUNK_SIZE
-                    ):
+                    for idx in range(start, len(data), media_downloader.CHUNK_SIZE):
                         yield data[idx : idx + media_downloader.CHUNK_SIZE]
 
             async def noop_progress(*args, **kwargs):
@@ -1039,9 +1034,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
                 new=noop_progress,
             ):
                 status, result_path = self.loop.run_until_complete(
-                    download_media(
-                        client, message, ["video"], {"video": ["all"]}, node
-                    )
+                    download_media(client, message, ["video"], {"video": ["all"]}, node)
                 )
             self.assertEqual(status, DownloadStatus.SuccessDownload)
             self.assertEqual(client.offsets, [1, 0])
@@ -1077,9 +1070,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
                         yield data[:4]
                         raise pyrogram.errors.exceptions.bad_request_400.FileReferenceExpired()
                     start = offset * media_downloader.CHUNK_SIZE
-                    for idx in range(
-                        start, len(data), media_downloader.CHUNK_SIZE
-                    ):
+                    for idx in range(start, len(data), media_downloader.CHUNK_SIZE):
                         yield data[idx : idx + media_downloader.CHUNK_SIZE]
 
             async def refresh_fetch(client, msg):
@@ -1123,9 +1114,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
 
     @mock.patch("media_downloader._mark_message_job_pending")
     @mock.patch("media_downloader.logger")
-    def test_worker_cancel_requeues_current_job(
-        self, mock_logger, mock_mark_pending
-    ):
+    def test_worker_cancel_requeues_current_job(self, mock_logger, mock_mark_pending):
         rest_app(MOCK_CONF)
         app.is_running = True
         node = TaskNode(chat_id=8654123)
@@ -1229,6 +1218,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
             await real_sleep(0)
 
         with mock.patch("media_downloader.asyncio.sleep", new=no_sleep):
+
             async def run_loop():
                 task = asyncio.create_task(
                     media_downloader.pending_queue_loop(FailingClient())
@@ -1242,7 +1232,9 @@ class MediaDownloaderTestCase(unittest.TestCase):
                     pass
 
             self.loop.run_until_complete(run_loop())
-        self.assertEqual(mock_mark_pending.call_count, media_downloader.QUEUE_RETRY_MAX - 1)
+        self.assertEqual(
+            mock_mark_pending.call_count, media_downloader.QUEUE_RETRY_MAX - 1
+        )
         mock_mark_failed.assert_called_with(
             "msg:8654123:1000",
             "queue failed after retries: dc5 stuck",

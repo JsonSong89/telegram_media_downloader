@@ -17,12 +17,7 @@ from module.database import (
     reset_database,
 )
 from module.migrate_data import migrate_yaml_state
-from module.models import (
-    ChatProgress,
-    DownloadHistory,
-    MediaFingerprint,
-    Task,
-)
+from module.models import ChatProgress, DownloadHistory, MediaFingerprint, Task
 
 
 class DatabaseConfigTestCase(unittest.TestCase):

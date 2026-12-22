@@ -49,11 +49,15 @@ from utils.format import (
 from utils.meta_data import MetaData
 
 _mimetypes = MimeTypes()
-with (Path(pyrogram.__file__).parent / "mime_types.txt").open(encoding="utf-8") as _mime_types_file:
+with (Path(pyrogram.__file__).parent / "mime_types.txt").open(
+    encoding="utf-8"
+) as _mime_types_file:
     _mimetypes.readfp(_mime_types_file)
 # (chat_id, message_id) -> DownloadStatus，按条目数限制的 LRU 缓存
 _DOWNLOAD_CACHE_MAX_SIZE = 100_000
-_download_cache: "OrderedDict[Tuple[Union[int, str], int], DownloadStatus]" = OrderedDict()
+_download_cache: "OrderedDict[Tuple[Union[int, str], int], DownloadStatus]" = (
+    OrderedDict()
+)
 
 
 def reset_download_cache():
@@ -674,7 +678,9 @@ async def process_caption(
     return truncated_caption
 
 
-def convert_message_entity(client, entity: "pyrogram.raw.base.MessageEntity") -> Optional["pyrogram.types.MessageEntity"]:
+def convert_message_entity(
+    client, entity: "pyrogram.raw.base.MessageEntity"
+) -> Optional["pyrogram.types.MessageEntity"]:
     # Special case for InputMessageEntityMentionName -> MessageEntityType.TEXT_MENTION
     # This happens in case of UpdateShortSentMessage inside send_message() where entities are parsed from the input
     if isinstance(entity, pyrogram.raw.types.InputMessageEntityMentionName):
@@ -693,8 +699,9 @@ def convert_message_entity(client, entity: "pyrogram.raw.base.MessageEntity") ->
         language=getattr(entity, "language", None),
         custom_emoji_id=getattr(entity, "document_id", None),
         expandable=getattr(entity, "collapsed", None),
-        client=client
+        client=client,
     )
+
 
 def convert_entities(
     entities: List[pyrogram.raw.base.MessageEntity],
@@ -704,9 +711,7 @@ def convert_entities(
         return []
 
     try:
-        return [
-            convert_message_entity(None, entity) for entity in entities
-        ]
+        return [convert_message_entity(None, entity) for entity in entities]
     except Exception as e:
         logger.warning(f"Failed to convert entities: {e}")
         return []

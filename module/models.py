@@ -4,11 +4,11 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     DateTime,
     Index,
     Integer,
-    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -38,7 +38,9 @@ class Task(Base):
     task_key: Mapped[Optional[str]] = mapped_column(
         String(64), unique=True, nullable=True
     )
-    task_type: Mapped[str] = mapped_column(String(32), nullable=False, default="download")
+    task_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="download"
+    )
     chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="pending", index=True
@@ -48,7 +50,9 @@ class Task(Base):
     success_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    progress_message_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    progress_message_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger, nullable=True
+    )
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow
@@ -80,7 +84,9 @@ class DownloadHistory(Base):
         String(32), nullable=False, default="pending", index=True
     )
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    task_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    task_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
     local_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow
@@ -183,12 +189,8 @@ class PackageItem(Base):
     file_name: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     media_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     file_size: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
-    downloaded: Mapped[bool] = mapped_column(
-        Integer, nullable=False, default=0
-    )
-    message_date: Mapped[Optional[datetime]] = mapped_column(
-        DateTime, nullable=True
-    )
+    downloaded: Mapped[bool] = mapped_column(Integer, nullable=False, default=0)
+    message_date: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow
     )

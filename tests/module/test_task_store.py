@@ -10,9 +10,9 @@ from module.database import MysqlConfig, init_database, reset_database
 from module.models import Task
 from module.task_store import (
     claim_pending_message_jobs,
-    requeue_failed_message_jobs,
     next_task_key,
     payload_to_task_node,
+    requeue_failed_message_jobs,
     reset_interrupted_tasks,
     task_node_to_payload,
     update_task_status,
