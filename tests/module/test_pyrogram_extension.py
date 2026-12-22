@@ -1,9 +1,14 @@
 """test pyrogram extension hooks"""
 
+import asyncio
 import unittest
 from unittest import mock
 
-from module.pyrogram_extension import HookClient, HookSession
+from module.pyrogram_extension import (
+    HookClient,
+    HookSession,
+    reset_media_session,
+)
 
 
 class HookClientTestCase(unittest.TestCase):
@@ -37,3 +42,30 @@ class HookClientTestCase(unittest.TestCase):
             start_timeout=900,
         )
         self.assertEqual(session.START_TIMEOUT, 900)
+
+    def test_reset_media_session_with_cooldown(self):
+        class DummySession:
+            def __init__(self):
+                self.stopped = False
+
+            async def stop(self):
+                self.stopped = True
+
+        class DummyClient:
+            def __init__(self):
+                self.media_sessions = {4: DummySession()}
+
+        client = DummyClient()
+        loop = asyncio.new_event_loop()
+        try:
+            first = loop.run_until_complete(reset_media_session(client, 4))
+            self.assertTrue(first)
+            self.assertNotIn(4, client.media_sessions)
+            session = DummySession()
+            client.media_sessions[4] = session
+            second = loop.run_until_complete(reset_media_session(client, 4))
+            self.assertFalse(second)
+            self.assertFalse(session.stopped)
+            self.assertIn(4, client.media_sessions)
+        finally:
+            loop.close()

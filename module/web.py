@@ -50,7 +50,10 @@ from module.repository import (
     update_package_item_dates,
 )
 from module.scanner import scan_chat_package
-from module.task_store import requeue_failed_message_jobs
+from module.task_store import (
+    requeue_failed_message_jobs,
+    retry_scheduled_message_jobs,
+)
 from module.throttle import throttle
 from module.download_stat import (
     DownloadState,
@@ -431,6 +434,11 @@ def api_tasks():
                     "failed_count": row.failed_count,
                     "skipped_count": row.skipped_count,
                     "error": row.error,
+                    "error_type": row.error_type,
+                    "retry_count": row.retry_count,
+                    "next_retry_at": row.next_retry_at.isoformat()
+                    if row.next_retry_at
+                    else None,
                     "created_at": row.created_at.isoformat()
                     if row.created_at
                     else None,
@@ -465,6 +473,28 @@ def api_retry_failed_tasks():
         database = get_database()
         with database.session() as session:
             requeued = requeue_failed_message_jobs(session, task_keys)
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"requeued": 0, "error": str(exc)}), 503
+    return jsonify({"requeued": len(requeued), "task_keys": requeued})
+
+
+@_flask_app.route("/api/tasks/retry-now", methods=["POST"])
+@login_required
+def api_retry_tasks_now():
+    """Make scheduled pending message jobs immediately claimable."""
+    data = request.get_json(silent=True) or {}
+    retry_all = bool(data.get("all", False))
+    raw_keys = data.get("task_keys")
+    if not retry_all:
+        if not isinstance(raw_keys, list) or not raw_keys:
+            return jsonify({"requeued": 0, "error": "task_keys is required"}), 400
+        task_keys = [str(key) for key in raw_keys]
+    else:
+        task_keys = None
+    try:
+        database = get_database()
+        with database.session() as session:
+            requeued = retry_scheduled_message_jobs(session, task_keys)
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"requeued": 0, "error": str(exc)}), 503
     return jsonify({"requeued": len(requeued), "task_keys": requeued})

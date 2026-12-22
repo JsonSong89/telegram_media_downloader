@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import random
 import shutil
 import time
 from typing import List, Optional, Tuple, Union
@@ -25,9 +26,11 @@ from module.notify import notify
 from module.throttle import throttle
 from module.task_store import (
     claim_pending_message_jobs,
+    get_task_retry_count,
     get_task_status,
     payload_to_task_node,
     reset_interrupted_tasks,
+    schedule_task_retry,
     task_node_to_payload,
     update_task_status,
     upsert_task,
@@ -46,6 +49,7 @@ from module.pyrogram_extension import (
     get_extension,
     record_download_status,
     report_bot_download_status,
+    reset_media_session,
     set_max_concurrent_transmissions,
     set_meta_data,
     update_cloud_upload_stat,
@@ -74,9 +78,9 @@ RETRY_TIME_OUT = 3
 RETRY_BACKOFF_BASE = 10
 CHUNK_SIZE = 1024 * 1024
 MAX_FILE_REF_RETRIES = 3
-QUEUE_RETRY_MAX = 5
-QUEUE_RETRY_BASE = 2
-_QUEUE_RETRY_STATE: dict = {}
+AUTO_RETRY_MAX = 5
+AUTO_RETRY_DELAYS = (60, 300, 900, 3600, 14400)
+AUTO_RETRY_JITTER = 0.1
 _processing_count = 0
 _direct_queued_keys: set = set()
 _FILE_REFERENCE_ERRORS = (
@@ -326,6 +330,147 @@ def _task_status_from_download(status: DownloadStatus) -> str:
     return "running"
 
 
+def _classify_error(error: Optional[str]) -> str:
+    """Classify a download error as transient (retryable) or permanent."""
+    text = (error or "").lower()
+    if not text:
+        return "permanent"
+    permanent_markers = (
+        "badrequest",
+        "size verification failed",
+        "size mismatch",
+        "insufficient disk space",
+        "message not found",
+        "stopped by user",
+        "media missing",
+        "file reference expired after",
+        "not supported",
+        "no_media",
+    )
+    if any(marker in text for marker in permanent_markers):
+        return "permanent"
+    transient_markers = (
+        "oserror",
+        "timeout",
+        "timed out",
+        "session",
+        "not started",
+        "failed to invoke",
+        "connection",
+        "network",
+        "floodwait",
+        "retry exhausted",
+        "dc",
+        "server",
+        "temporar",
+    )
+    if any(marker in text for marker in transient_markers):
+        return "transient"
+    return "permanent"
+
+
+def _retry_delay_seconds(retry_count: int) -> float:
+    """Return exponential backoff delay with jitter for retry number."""
+    index = max(0, min(retry_count - 1, len(AUTO_RETRY_DELAYS) - 1))
+    base = float(AUTO_RETRY_DELAYS[index])
+    jitter = random.uniform(1 - AUTO_RETRY_JITTER, 1 + AUTO_RETRY_JITTER)
+    return base * jitter
+
+
+def _media_dc_id(media) -> Optional[int]:
+    """Decode the target DC id from a media object's file_id."""
+    if media is None:
+        return None
+    try:
+        dc_id = FileId.decode(media.file_id).dc_id
+        return int(dc_id) if dc_id is not None else None
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _is_session_error(exc: BaseException) -> bool:
+    """Whether an exception indicates a stuck/disconnected media session."""
+    text = str(exc).lower()
+    return (
+        "is not started" in text
+        or "failed to invoke" in text
+        or ("session" in text and ("starting" in text or "stopped" in text))
+    )
+
+
+def _schedule_job_retry(
+    task_key: str,
+    error: str,
+    *,
+    error_type: str = "transient",
+    final_error: Optional[str] = None,
+) -> Tuple[str, int, float]:
+    """Persist a delayed retry or mark failed when retries are exhausted."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return "unavailable", 0, 0.0
+    try:
+        with database.session() as session:
+            current = get_task_retry_count(session, task_key)
+            if current is None:
+                return "missing", 0, 0.0
+            if error_type != "transient":
+                update_task_status(
+                    session, task_key, "failed", error=error, error_type=error_type
+                )
+                return "failed", current, 0.0
+            if current >= AUTO_RETRY_MAX:
+                update_task_status(
+                    session,
+                    task_key,
+                    "failed",
+                    error=final_error or error,
+                    error_type="transient",
+                )
+                return "exhausted", current, 0.0
+            retry_count = current + 1
+            delay = _retry_delay_seconds(retry_count)
+            schedule_task_retry(
+                session, task_key, delay, error, error_type="transient"
+            )
+            return "scheduled", retry_count, delay
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"排期自动重试失败: {exc}")
+        return "unavailable", 0, 0.0
+
+
+def _handle_failed_download(
+    node: TaskNode, message_id: int, error: Optional[str]
+) -> str:
+    """Route a failed download to delayed retry or terminal failure."""
+    error_text = error or "download failed"
+    error_type = _classify_error(error_text)
+    if error_type == "transient":
+        outcome, retry_count, delay = _schedule_job_retry(
+            _message_job_key(node, message_id), error_text
+        )
+        if outcome == "scheduled":
+            logger.warning(
+                f"Message[{message_id}] 可恢复错误，已排期第 {retry_count} 次"
+                f"自动重试（{delay:.0f}s 后）: {error_text}"
+            )
+            return "scheduled"
+        if outcome == "exhausted":
+            logger.error(
+                f"Message[{message_id}] 自动重试已达上限 "
+                f"{AUTO_RETRY_MAX} 次: {error_text}"
+            )
+    _finish_message_job(
+        node,
+        message_id,
+        DownloadStatus.FailedDownload,
+        error=error_text,
+        error_type=error_type,
+    )
+    return "failed"
+
+
 def _persist_message_job(
     node: TaskNode, message: pyrogram.types.Message, status: str = "running"
 ) -> bool:
@@ -376,7 +521,10 @@ def _mark_message_job_running(node: TaskNode, message_id: int) -> None:
 
 
 def _mark_message_job_pending(
-    node: TaskNode, message_id: int, error: Optional[str] = None
+    node: TaskNode,
+    message_id: int,
+    error: Optional[str] = None,
+    error_type: Optional[str] = None,
 ) -> None:
     """Reset a message job back to pending."""
     try:
@@ -390,6 +538,7 @@ def _mark_message_job_pending(
                 _message_job_key(node, message_id),
                 "pending",
                 error=error,
+                error_type=error_type,
             )
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(f"重置下载任务为 pending 失败: {exc}")
@@ -400,6 +549,7 @@ def _finish_message_job(
     message_id: int,
     status: DownloadStatus,
     error: Optional[str] = None,
+    error_type: Optional[str] = None,
 ) -> None:
     """Update persisted message job status, counters and error."""
     try:
@@ -417,6 +567,7 @@ def _finish_message_job(
                 _message_job_key(node, message_id),
                 task_status,
                 error=error_text,
+                error_type=error_type,
                 success_count=1 if status is DownloadStatus.SuccessDownload else 0,
                 failed_count=1 if status is DownloadStatus.FailedDownload else 0,
                 skipped_count=1 if status is DownloadStatus.SkipDownload else 0,
@@ -461,7 +612,9 @@ def _claim_next_pending_job(exclude_keys: Optional[List[str]] = None):
         }
 
 
-def _mark_job_failed(task_key: str, error: str) -> None:
+def _mark_job_failed(
+    task_key: str, error: str, error_type: str = "permanent"
+) -> None:
     """Mark a persisted job failed with error message."""
     try:
         database = get_database()
@@ -469,22 +622,11 @@ def _mark_job_failed(task_key: str, error: str) -> None:
         return
     try:
         with database.session() as session:
-            update_task_status(session, task_key, "failed", error=error)
+            update_task_status(
+                session, task_key, "failed", error=error, error_type=error_type
+            )
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(f"标记任务失败状态出错: {exc}")
-
-
-def _mark_job_pending(task_key: str, error: str) -> None:
-    """Reset a persisted job back to pending with retry error."""
-    try:
-        database = get_database()
-    except DatabaseError:
-        return
-    try:
-        with database.session() as session:
-            update_task_status(session, task_key, "pending", error=error)
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.warning(f"标记任务 pending 状态出错: {exc}")
 
 
 async def pending_queue_loop(client: pyrogram.client.Client):
@@ -501,13 +643,7 @@ async def pending_queue_loop(client: pyrogram.client.Client):
             if queue.qsize() + _processing_count >= capacity:
                 await asyncio.sleep(0.2)
                 continue
-            now = time.time()
-            blocked = [
-                key
-                for key, (_, retry_at) in _QUEUE_RETRY_STATE.items()
-                if retry_at > now
-            ]
-            blocked.extend(_direct_queued_keys)
+            blocked = list(_direct_queued_keys)
             job = _claim_next_pending_job(exclude_keys=blocked)
             if job is None:
                 await asyncio.sleep(0.5)
@@ -522,34 +658,29 @@ async def pending_queue_loop(client: pyrogram.client.Client):
                     chat_id=node.chat_id, message_ids=message_id
                 )
                 if not message or getattr(message, "empty", False):
-                    _QUEUE_RETRY_STATE.pop(task_key, None)
                     _mark_job_failed(task_key, "message not found")
                 else:
-                    _QUEUE_RETRY_STATE.pop(task_key, None)
                     node.total_task += 1
                     node.download_status[message_id] = DownloadStatus.Downloading
                     node.is_running = True
                     await queue.put((message, node))
             except Exception as job_exc:  # pylint: disable=broad-except
-                retry_count = _QUEUE_RETRY_STATE.get(task_key, (0, 0))[0] + 1
-                if retry_count >= QUEUE_RETRY_MAX:
-                    _QUEUE_RETRY_STATE.pop(task_key, None)
-                    _mark_job_failed(
-                        task_key, f"queue failed after retries: {job_exc}"
-                    )
-                else:
-                    delay = min(QUEUE_RETRY_BASE**retry_count, 60)
-                    _QUEUE_RETRY_STATE[task_key] = (
-                        retry_count,
-                        time.time() + delay,
-                    )
-                    _mark_job_pending(
-                        task_key,
-                        f"queue retry {retry_count}: {job_exc}",
-                    )
+                outcome, retry_count, delay = _schedule_job_retry(
+                    task_key,
+                    f"queue retry: {job_exc}",
+                    error_type="transient",
+                    final_error=f"queue failed after retries: {job_exc}",
+                )
+                if outcome == "scheduled":
                     logger.warning(
-                        f"待处理任务队列异常（第 {retry_count} 次，{delay}s 后重试）: "
+                        f"待处理任务队列异常（第 {retry_count} 次，{delay:.0f}s 后重试）: "
                         f"{job_exc}"
+                    )
+                elif outcome == "exhausted":
+                    logger.error(f"待处理任务队列重试耗尽: {job_exc}")
+                elif outcome == "unavailable":
+                    _mark_job_failed(
+                        task_key, f"queue failed: {job_exc}", "transient"
                     )
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(f"待处理任务队列异常: {exc}")
@@ -1242,27 +1373,35 @@ async def download_media(
             break
         except OSError as os_err:
             _set_node_error(node, message_id, f"OSError: {os_err}")
-            backoff = min(RETRY_BACKOFF_BASE * (2**retry_index), 40)
-            logger.warning(
-                f"Message[{message.id}] OSError: {os_err}, retry after {backoff}s"
-            )
-            await asyncio.sleep(backoff)
+            if _is_session_error(os_err) or retry_index >= 1:
+                dc_id = _media_dc_id(_media)
+                if await reset_media_session(client, dc_id):
+                    logger.warning(
+                        f"Message[{message.id}] 已重置媒体会话 dc_id={dc_id}"
+                    )
             if _check_timeout(retry_index, message.id):
                 logger.error(
                     f"Message[{message.id}]: OSError retry exhausted, download skipped."
                 )
+            else:
+                backoff = min(RETRY_BACKOFF_BASE * (2**retry_index), 40)
+                logger.warning(
+                    f"Message[{message.id}] OSError: {os_err}, retry after {backoff}s"
+                )
+                await asyncio.sleep(backoff)
         except TypeError:
             # pylint: disable = C0301
             _set_node_error(node, message_id, "download timeout")
-            logger.warning(
-                f"{_t('Timeout Error occurred when downloading Message')}[{message.id}], "
-                f"{_t('retrying after')} {RETRY_TIME_OUT} {_t('seconds')}"
-            )
-            await asyncio.sleep(RETRY_TIME_OUT)
             if _check_timeout(retry_index, message.id):
                 logger.error(
                     f"Message[{message.id}]: {_t('Timing out after 3 reties, download skipped.')}"
                 )
+            else:
+                logger.warning(
+                    f"{_t('Timeout Error occurred when downloading Message')}[{message.id}], "
+                    f"{_t('retrying after')} {RETRY_TIME_OUT} {_t('seconds')}"
+                )
+                await asyncio.sleep(RETRY_TIME_OUT)
         except Exception as e:
             # pylint: disable = C0301
             _set_node_error(node, message_id, str(e))
@@ -1362,17 +1501,17 @@ async def worker(client: pyrogram.client.Client):
                     node.flood_wait = False
             error = _get_node_error(node, message.id)
             if is_flood:
-                _mark_message_job_pending(node, message.id, error=error)
+                _mark_message_job_pending(
+                    node, message.id, error=error, error_type="transient"
+                )
             else:
                 status = node.download_status.get(
                     message.id, DownloadStatus.FailedDownload
                 )
-                _finish_message_job(
-                    node,
-                    message.id,
-                    status,
-                    error=error if status is DownloadStatus.FailedDownload else None,
-                )
+                if status is DownloadStatus.FailedDownload:
+                    _handle_failed_download(node, message.id, error)
+                else:
+                    _finish_message_job(node, message.id, status, error=None)
             item = None
         except asyncio.CancelledError:
             if item is not None:
@@ -1394,12 +1533,7 @@ async def worker(client: pyrogram.client.Client):
                 try:
                     node.download_status[message.id] = DownloadStatus.FailedDownload
                     _set_node_error(node, message.id, str(e))
-                    _finish_message_job(
-                        node,
-                        message.id,
-                        DownloadStatus.FailedDownload,
-                        error=str(e),
-                    )
+                    _handle_failed_download(node, message.id, str(e))
                 except Exception as finish_err:  # pylint: disable=broad-except
                     logger.warning(f"更新失败任务状态出错: {finish_err}")
                 item = None

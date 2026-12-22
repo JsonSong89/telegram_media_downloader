@@ -50,6 +50,9 @@ type TaskItem = {
   failed_count: number | null;
   skipped_count: number | null;
   error: string | null;
+  error_type: string | null;
+  retry_count: number | null;
+  next_retry_at: string | null;
   created_at: string | null;
   updated_at: string | null;
 };
@@ -325,6 +328,26 @@ export default function App() {
       );
       setSelectedFailedKeys([]);
       await Promise.all([loadFailedTasks(), refreshTasks(), refreshLive()]);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const retryTaskNow = async (taskKey: string) => {
+    setNotice("");
+    setError("");
+    try {
+      const res = await apiPost<{
+        requeued: number;
+        task_keys?: string[];
+        error?: string;
+      }>("/api/tasks/retry-now", { task_keys: [taskKey] });
+      if (res.error) {
+        setError(res.error);
+        return;
+      }
+      setNotice(`已立即重试 ${res.requeued} 个任务`);
+      await Promise.all([refreshTasks(), loadFailedTasks(), refreshLive()]);
     } catch (e) {
       setError(String(e));
     }
@@ -1064,6 +1087,8 @@ export default function App() {
                       <th>任务键</th>
                       <th>频道</th>
                       <th>消息 ID</th>
+                      <th>重试</th>
+                      <th>类型</th>
                       <th>错误</th>
                       <th>更新时间</th>
                     </tr>
@@ -1090,6 +1115,14 @@ export default function App() {
                           <td>{t.task_key ?? "-"}</td>
                           <td>{t.chat_id}</td>
                           <td>{t.message_id ?? "-"}</td>
+                          <td>{t.retry_count ?? 0}</td>
+                          <td>
+                            {t.error_type === "transient"
+                              ? "可恢复"
+                              : t.error_type === "permanent"
+                                ? "永久"
+                                : "-"}
+                          </td>
                           <td className="filename" title={t.error ?? ""}>
                             {t.error ?? "-"}
                           </td>
@@ -1141,8 +1174,11 @@ export default function App() {
                     <th>成功</th>
                     <th>失败</th>
                     <th>跳过</th>
+                    <th>重试</th>
+                    <th>下次重试</th>
                     <th>错误</th>
                     <th>创建时间</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1159,8 +1195,27 @@ export default function App() {
                       <td>{t.success_count ?? "-"}</td>
                       <td>{t.failed_count ?? "-"}</td>
                       <td>{t.skipped_count ?? "-"}</td>
-                      <td>{t.error ?? "-"}</td>
+                      <td>{t.retry_count ?? 0}</td>
+                      <td>{t.next_retry_at ? formatTime(t.next_retry_at) : "-"}</td>
+                      <td className="filename" title={t.error ?? ""}>
+                        {t.error ?? "-"}
+                      </td>
                       <td>{formatTime(t.created_at)}</td>
+                      <td>
+                        {t.task_key &&
+                        t.task_type === "download_message" &&
+                        t.status === "pending" &&
+                        t.next_retry_at ? (
+                          <button
+                            className="btn"
+                            onClick={() => retryTaskNow(t.task_key as string)}
+                          >
+                            立即重试
+                          </button>
+                        ) : (
+                          "-"
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

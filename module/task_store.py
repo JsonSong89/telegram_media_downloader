@@ -1,6 +1,6 @@
 """Persisted task helpers (task IDs, message job queue, crash recovery)."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import or_, select
@@ -37,6 +37,7 @@ def upsert_task(
     payload: Optional[Dict[str, Any]] = None,
     total_count: int = 0,
     error: Optional[str] = None,
+    error_type: Optional[str] = None,
 ) -> Task:
     """Create or update a task row keyed by task_key."""
     session.flush()
@@ -50,20 +51,30 @@ def upsert_task(
             payload=payload,
             total_count=total_count,
             error=error,
+            error_type=error_type,
         )
         session.add(row)
     else:
         row.task_type = task_type
         row.chat_id = int(chat_id)
+        if row.status == "failed" and status in ("pending", "running"):
+            row.retry_count = 0
+            row.next_retry_at = None
+            row.error_type = None
         row.status = status
         if payload is not None:
             row.payload = payload
         if total_count:
             row.total_count = total_count
         row.error = error
+        if error_type is not None:
+            row.error_type = error_type
         row.updated_at = utcnow()
         if status in ("success", "failed", "skipped"):
             row.finished_at = utcnow()
+            row.next_retry_at = None
+        else:
+            row.finished_at = None
     return row
 
 
@@ -77,6 +88,9 @@ def update_task_status(
     failed_count: Optional[int] = None,
     skipped_count: Optional[int] = None,
     progress_message_id: Optional[int] = None,
+    error_type: Optional[str] = None,
+    next_retry_at: Optional[datetime] = None,
+    retry_count: Optional[int] = None,
 ) -> Optional[Task]:
     """Update a task's status/counters by task_key."""
     session.flush()
@@ -87,6 +101,14 @@ def update_task_status(
     row.updated_at = utcnow()
     if error is not None:
         row.error = error
+    if error_type is not None:
+        row.error_type = error_type
+    elif status in ("success", "skipped", "running"):
+        row.error_type = None
+    if next_retry_at is not None:
+        row.next_retry_at = next_retry_at
+    if retry_count is not None:
+        row.retry_count = retry_count
     if success_count is not None:
         row.success_count = success_count
     if failed_count is not None:
@@ -97,6 +119,11 @@ def update_task_status(
         row.progress_message_id = progress_message_id
     if status in ("success", "failed", "skipped"):
         row.finished_at = utcnow()
+        row.next_retry_at = None
+    elif status in ("pending", "running"):
+        row.finished_at = None
+        if next_retry_at is None:
+            row.next_retry_at = None
     return row
 
 
@@ -116,6 +143,7 @@ def reset_interrupted_tasks(session: Session) -> Dict[str, int]:
         if row.task_type == "download_message":
             if row.status == "running":
                 row.status = "pending"
+                row.next_retry_at = None
                 row.updated_at = utcnow()
                 requeued += 1
         elif row.status == "running":
@@ -150,12 +178,80 @@ def requeue_failed_message_jobs(
     for row in rows:
         row.status = "pending"
         row.error = None
+        row.error_type = None
+        row.retry_count = 0
+        row.next_retry_at = None
         row.finished_at = None
         row.updated_at = now
         if row.task_key:
             requeued.append(row.task_key)
     session.flush()
     return requeued
+
+
+def retry_scheduled_message_jobs(
+    session: Session, task_keys: Optional[List[str]] = None
+) -> List[str]:
+    """Make scheduled pending download jobs immediately claimable."""
+    session.flush()
+    stmt = select(Task).where(
+        Task.task_type == "download_message",
+        Task.status == "pending",
+        Task.next_retry_at.is_not(None),
+    )
+    if task_keys is not None:
+        if not task_keys:
+            return []
+        stmt = stmt.where(Task.task_key.in_(task_keys))
+    rows = list(
+        session.scalars(stmt.order_by(Task.created_at.asc(), Task.id.asc())).all()
+    )
+    now = utcnow()
+    requeued: List[str] = []
+    for row in rows:
+        row.retry_count = 0
+        row.next_retry_at = None
+        row.error = None
+        row.error_type = None
+        row.updated_at = now
+        if row.task_key:
+            requeued.append(row.task_key)
+    session.flush()
+    return requeued
+
+
+def get_task_retry_count(session: Session, task_key: str) -> Optional[int]:
+    """Return persisted retry_count for a task_key, or None if missing."""
+    session.flush()
+    row = session.scalars(
+        select(Task.retry_count).where(Task.task_key == task_key)
+    ).first()
+    return None if row is None else int(row or 0)
+
+
+def schedule_task_retry(
+    session: Session,
+    task_key: str,
+    delay_seconds: float,
+    error: Optional[str],
+    *,
+    error_type: str = "transient",
+) -> Optional[Task]:
+    """Schedule a pending retry for a message job after delay_seconds."""
+    session.flush()
+    row = session.scalars(select(Task).where(Task.task_key == task_key)).first()
+    if row is None:
+        return None
+    now = utcnow()
+    row.retry_count = int(row.retry_count or 0) + 1
+    row.status = "pending"
+    row.error = error
+    row.error_type = error_type
+    row.next_retry_at = now + timedelta(seconds=max(0.0, delay_seconds))
+    row.finished_at = None
+    row.updated_at = now
+    session.flush()
+    return row
 
 
 def get_task_status(session: Session, task_key: str) -> Optional[str]:
@@ -172,11 +268,13 @@ def claim_pending_message_jobs(
     exclude_keys: Optional[List[str]] = None,
 ) -> List[Task]:
     """Claim pending download_message jobs (MySQL: FOR UPDATE SKIP LOCKED)."""
+    now = utcnow()
     stmt = (
         select(Task)
         .where(
             Task.task_type == "download_message",
             Task.status == "pending",
+            or_(Task.next_retry_at.is_(None), Task.next_retry_at <= now),
         )
         .order_by(Task.created_at.asc(), Task.id.asc())
         .limit(limit)
@@ -189,9 +287,9 @@ def claim_pending_message_jobs(
     if dialect == "mysql":
         stmt = stmt.with_for_update(skip_locked=True)
     rows = list(session.scalars(stmt).all())
-    now = utcnow()
     for row in rows:
         row.status = "running"
+        row.next_retry_at = None
         row.updated_at = now
     session.flush()
     return rows

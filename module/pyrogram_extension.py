@@ -1442,6 +1442,48 @@ async def update_upload_stat(
 
 
 # pylint: enable=W0201
+_MEDIA_SESSION_RESET_AT: dict = {}
+MEDIA_SESSION_RESET_COOLDOWN = 30.0
+
+
+async def reset_media_session(
+    client: pyrogram.Client,
+    dc_id: Optional[int] = None,
+    *,
+    force: bool = False,
+) -> bool:
+    """Stop and drop a media session so Kurigram recreates it on next use."""
+    media_sessions = getattr(client, "media_sessions", None)
+    if not isinstance(media_sessions, dict):
+        return False
+    if dc_id is not None:
+        keys = [dc_id]
+    else:
+        keys = list(media_sessions.keys())
+    now = time.time()
+    reset = False
+    for key in keys:
+        session = media_sessions.get(key)
+        if session is None:
+            continue
+        cache_key = (id(client), key)
+        if (
+            not force
+            and now - _MEDIA_SESSION_RESET_AT.get(cache_key, 0.0)
+            < MEDIA_SESSION_RESET_COOLDOWN
+        ):
+            continue
+        _MEDIA_SESSION_RESET_AT[cache_key] = now
+        try:
+            await session.stop()
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"重置媒体会话 {key} 失败: {exc}")
+        if media_sessions.get(key) is session:
+            media_sessions.pop(key, None)
+        reset = True
+    return reset
+
+
 class HookSession(pyrogram.session.Session):
     """Hook Session"""
 

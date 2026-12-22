@@ -50,6 +50,13 @@ class Task(Base):
     skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     progress_message_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    error_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow
     )
@@ -61,6 +68,7 @@ class Task(Base):
     __table_args__ = (
         Index("ix_tasks_status_created", "status", "created_at"),
         Index("ix_tasks_chat_created", "chat_id", "created_at"),
+        Index("ix_tasks_status_next_retry", "status", "next_retry_at"),
     )
 
 

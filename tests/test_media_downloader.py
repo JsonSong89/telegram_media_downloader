@@ -127,7 +127,6 @@ def rest_app(conf: dict):
     app.max_concurrent_transmissions: int = 1
     throttle.reset()
     set_download_state(DownloadState.Downloading)
-    media_downloader._QUEUE_RETRY_STATE.clear()  # pylint: disable=protected-access
     media_downloader._processing_count = 0  # pylint: disable=protected-access
     media_downloader._direct_queued_keys.clear()  # pylint: disable=protected-access
     app.web_host: str = "localhost"
@@ -1161,11 +1160,11 @@ class MediaDownloaderTestCase(unittest.TestCase):
         requeued = media_downloader.queue.get_nowait()
         self.assertEqual(requeued[0].id, 1001)
 
-    @mock.patch("media_downloader._finish_message_job")
+    @mock.patch("media_downloader._handle_failed_download")
     @mock.patch("media_downloader.download_task")
     @mock.patch("media_downloader.logger")
-    def test_worker_marks_failed_on_exception(
-        self, mock_logger, mock_download_task, mock_finish_job
+    def test_worker_handles_failed_exception(
+        self, mock_logger, mock_download_task, mock_handle_failed
     ):
         rest_app(MOCK_CONF)
         app.is_running = True
@@ -1195,17 +1194,80 @@ class MediaDownloaderTestCase(unittest.TestCase):
                 pass
 
         self.loop.run_until_complete(run_worker())
-        mock_finish_job.assert_called_with(
-            node, 999, DownloadStatus.FailedDownload, error="session stuck"
+        mock_handle_failed.assert_called_with(node, 999, "session stuck")
+
+    @mock.patch("media_downloader._finish_message_job")
+    @mock.patch("media_downloader._schedule_job_retry")
+    @mock.patch("media_downloader.logger")
+    def test_handle_failed_download_routes_by_error_type(
+        self, mock_logger, mock_schedule, mock_finish
+    ):
+        rest_app(MOCK_CONF)
+        node = TaskNode(chat_id=8654123)
+        mock_schedule.return_value = ("scheduled", 1, 60.0)
+        outcome = media_downloader._handle_failed_download(
+            node, 999, 'OSError: Waited 15s to invoke "upload.GetFile", '
+            "Session(dc_id=4, state=STARTING) is not started"
+        )
+        self.assertEqual(outcome, "scheduled")
+        mock_schedule.assert_called_once()
+        mock_finish.assert_not_called()
+
+        mock_schedule.reset_mock()
+        outcome = media_downloader._handle_failed_download(
+            node, 999, "BadRequest: message not found"
+        )
+        self.assertEqual(outcome, "failed")
+        mock_schedule.assert_not_called()
+        mock_finish.assert_called_with(
+            node,
+            999,
+            DownloadStatus.FailedDownload,
+            error="BadRequest: message not found",
+            error_type="permanent",
+        )
+
+        mock_finish.reset_mock()
+        mock_schedule.return_value = ("exhausted", 5, 0.0)
+        outcome = media_downloader._handle_failed_download(
+            node, 999, "OSError: connection reset"
+        )
+        self.assertEqual(outcome, "failed")
+        mock_finish.assert_called_with(
+            node,
+            999,
+            DownloadStatus.FailedDownload,
+            error="OSError: connection reset",
+            error_type="transient",
+        )
+
+    def test_error_classification(self):
+        rest_app(MOCK_CONF)
+        self.assertEqual(
+            media_downloader._classify_error(
+                'OSError: Failed to invoke "upload.GetFile" after 10 retries'
+            ),
+            "transient",
+        )
+        self.assertEqual(
+            media_downloader._classify_error("Session is not started"),
+            "transient",
+        )
+        self.assertEqual(
+            media_downloader._classify_error("size verification failed: 1/2"),
+            "permanent",
+        )
+        self.assertEqual(
+            media_downloader._classify_error("BadRequest: CHAT_WRITE_FORBIDDEN"),
+            "permanent",
         )
 
     @mock.patch("media_downloader.throttle.is_cooling_down", return_value=False)
-    @mock.patch("media_downloader._mark_job_pending")
-    @mock.patch("media_downloader._mark_job_failed")
+    @mock.patch("media_downloader._schedule_job_retry")
     @mock.patch("media_downloader._claim_next_pending_job")
     @mock.patch("media_downloader.logger")
-    def test_pending_queue_retries_then_fails_on_fetch_error(
-        self, mock_logger, mock_claim, mock_mark_failed, mock_mark_pending, mock_cooling
+    def test_pending_queue_schedules_retry_on_fetch_error(
+        self, mock_logger, mock_claim, mock_schedule, mock_cooling
     ):
         rest_app(MOCK_CONF)
         app.is_running = True
@@ -1217,7 +1279,8 @@ class MediaDownloaderTestCase(unittest.TestCase):
                 "task_type": "Download",
             },
         }
-        mock_claim.side_effect = [job] * media_downloader.QUEUE_RETRY_MAX + [None]
+        mock_claim.side_effect = [job, None]
+        mock_schedule.return_value = ("scheduled", 1, 60.0)
 
         class FailingClient:
             async def get_messages(self, *args, **kwargs):
@@ -1242,10 +1305,11 @@ class MediaDownloaderTestCase(unittest.TestCase):
                     pass
 
             self.loop.run_until_complete(run_loop())
-        self.assertEqual(mock_mark_pending.call_count, media_downloader.QUEUE_RETRY_MAX - 1)
-        mock_mark_failed.assert_called_with(
+        mock_schedule.assert_called_once_with(
             "msg:8654123:1000",
-            "queue failed after retries: dc5 stuck",
+            "queue retry: dc5 stuck",
+            error_type="transient",
+            final_error="queue failed after retries: dc5 stuck",
         )
 
     @mock.patch("media_downloader.HookClient", new=MockClient)

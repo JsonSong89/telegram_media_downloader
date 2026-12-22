@@ -83,6 +83,10 @@ class WebApiTestCase(unittest.TestCase):
         resp = self.client.get("/api/tasks?status=success")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(len(resp.get_json()["items"]), 1)
+        item = resp.get_json()["items"][0]
+        self.assertIn("retry_count", item)
+        self.assertIn("next_retry_at", item)
+        self.assertIn("error_type", item)
         resp = self.client.get("/api/history?status=success&chat_id=123")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["items"][0]["file_name"], "a.mp4")
@@ -149,6 +153,43 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(rows["msg:123:2"].status, "pending")
         self.assertIsNone(rows["msg:123:1"].error)
         self.assertEqual(rows["1220-1"].status, "failed")
+
+    def test_retry_now_scheduled_tasks(self):
+        from module.task_store import schedule_task_retry
+
+        with self.database.session() as session:
+            session.add(
+                Task(
+                    task_key="msg:123:3",
+                    task_type="download_message",
+                    chat_id=123,
+                    status="pending",
+                    payload={"message_id": 3, "chat_id": 123},
+                )
+            )
+            session.flush()
+            schedule_task_retry(session, "msg:123:3", 300, "OSError: timeout")
+            session.add(
+                Task(
+                    task_key="msg:123:4",
+                    task_type="download_message",
+                    chat_id=123,
+                    status="success",
+                )
+            )
+        resp = self.client.post("/api/tasks/retry-now", json={})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post(
+            "/api/tasks/retry-now", json={"task_keys": ["msg:123:3", "msg:123:4"]}
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["requeued"], 1)
+        with self.database.session() as session:
+            row = session.query(Task).filter_by(task_key="msg:123:3").one()
+            self.assertIsNone(row.next_retry_at)
+            self.assertEqual(row.retry_count, 0)
+            self.assertIsNone(row.error)
+            self.assertIsNone(row.error_type)
 
     def test_concurrency_update(self):
         self.app.config_file = ""
