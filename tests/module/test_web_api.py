@@ -213,6 +213,15 @@ class WebApiTestCase(unittest.TestCase):
             headers={"Origin": "http://localhost"},
         )
         self.assertEqual(resp.status_code, 200)
+        resp = self.client.post(
+            "/api/concurrency",
+            json={"value": 2},
+            headers={
+                "Origin": "https://hm_tg_download.jsonsong.com",
+                "Host": "hm_tg_download.jsonsong.com",
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
 
     def test_downloads_status_and_state(self):
         _download_result[123] = {

@@ -111,7 +111,15 @@ def _check_same_origin() -> bool:
     source = request.headers.get("Origin") or request.headers.get("Referer")
     if not source:
         return True
-    return urlparse(source).netloc == request.host
+    source_host = (urlparse(source).hostname or "").lower()
+    if not source_host:
+        return False
+    # request.host is empty when the Host header contains characters Werkzeug
+    # considers invalid (e.g. underscore in hm_tg_download.jsonsong.com), so
+    # fall back to parsing the raw Host header.
+    host_header = request.headers.get("Host") or request.host or ""
+    request_host = (urlparse(f"//{host_header}").hostname or "").lower()
+    return bool(request_host) and source_host == request_host
 
 
 class User(UserMixin):
