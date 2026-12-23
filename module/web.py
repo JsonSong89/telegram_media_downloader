@@ -35,6 +35,7 @@ from module.database import DatabaseError, get_database
 from module.models import MediaFingerprint, Package, Task
 from module.repository import (
     count_package_items,
+    set_runtime_state,
     delete_keyword_rule,
     delete_package,
     get_download_history,
@@ -50,8 +51,14 @@ from module.repository import (
     update_package_item_dates,
 )
 from module.scanner import scan_chat_package
+from module.task_control import (
+    pause_active_jobs,
+    resume_active_jobs,
+)
 from module.task_store import (
+    pause_message_jobs,
     requeue_failed_message_jobs,
+    resume_message_jobs,
     retry_scheduled_message_jobs,
 )
 from module.throttle import throttle
@@ -434,6 +441,7 @@ def api_tasks():
                     "failed_count": row.failed_count,
                     "skipped_count": row.skipped_count,
                     "error": row.error,
+                    "payload": row.payload,
                     "error_type": row.error_type,
                     "retry_count": row.retry_count,
                     "next_retry_at": row.next_retry_at.isoformat()
@@ -498,6 +506,115 @@ def api_retry_tasks_now():
     except Exception as exc:  # pylint: disable=broad-except
         return jsonify({"requeued": 0, "error": str(exc)}), 503
     return jsonify({"requeued": len(requeued), "task_keys": requeued})
+
+
+@_flask_app.route("/api/tasks/detail")
+@login_required
+def api_task_detail():
+    """Return one persisted task with payload for the details modal."""
+    task_key = request.args.get("task_key")
+    if not task_key:
+        return jsonify({"error": "task_key is required"}), 400
+    try:
+        database = get_database()
+        with database.session() as session:
+            row = session.scalars(
+                select(Task).where(Task.task_key == task_key)
+            ).first()
+            if row is None:
+                return jsonify({"error": "task not found"}), 404
+            return jsonify(
+                {
+                    "id": row.id,
+                    "task_key": row.task_key,
+                    "task_type": row.task_type,
+                    "chat_id": row.chat_id,
+                    "status": row.status,
+                    "message_id": _task_message_id(row),
+                    "total_count": row.total_count,
+                    "success_count": row.success_count,
+                    "failed_count": row.failed_count,
+                    "skipped_count": row.skipped_count,
+                    "error": row.error,
+                    "payload": row.payload,
+                    "error_type": row.error_type,
+                    "retry_count": row.retry_count,
+                    "next_retry_at": row.next_retry_at.isoformat()
+                    if row.next_retry_at
+                    else None,
+                    "created_at": row.created_at.isoformat()
+                    if row.created_at
+                    else None,
+                    "updated_at": row.updated_at.isoformat()
+                    if row.updated_at
+                    else None,
+                    "finished_at": row.finished_at.isoformat()
+                    if row.finished_at
+                    else None,
+                }
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"error": str(exc)}), 503
+
+
+@_flask_app.route("/api/tasks/pause", methods=["POST"])
+@login_required
+def api_pause_tasks():
+    """Pause selected or all pending/running message jobs."""
+    data = request.get_json(silent=True) or {}
+    pause_all = bool(data.get("all", False))
+    raw_keys = data.get("task_keys")
+    if not pause_all:
+        if not isinstance(raw_keys, list) or not raw_keys:
+            return jsonify({"paused": 0, "error": "task_keys is required"}), 400
+        task_keys = [str(key) for key in raw_keys]
+    else:
+        task_keys = None
+    try:
+        database = get_database()
+        with database.session() as session:
+            paused = pause_message_jobs(session, task_keys)
+        pause_active_jobs(paused)
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"paused": 0, "error": str(exc)}), 503
+    return jsonify({"paused": len(paused), "task_keys": paused})
+
+
+@_flask_app.route("/api/tasks/resume", methods=["POST"])
+@login_required
+def api_resume_tasks():
+    """Resume selected or all paused message jobs."""
+    data = request.get_json(silent=True) or {}
+    resume_all = bool(data.get("all", False))
+    raw_keys = data.get("task_keys")
+    if not resume_all:
+        if not isinstance(raw_keys, list) or not raw_keys:
+            return jsonify({"resumed": 0, "error": "task_keys is required"}), 400
+        task_keys = [str(key) for key in raw_keys]
+    else:
+        task_keys = None
+    try:
+        database = get_database()
+        with database.session() as session:
+            stmt = select(Task.task_key).where(
+                Task.task_type == "download_message",
+                Task.status == "paused",
+            )
+            if task_keys is not None:
+                if not task_keys:
+                    return jsonify({"resumed": 0, "task_keys": []})
+                stmt = stmt.where(Task.task_key.in_(task_keys))
+            candidate_keys = [
+                key for key in session.scalars(stmt).all() if key
+            ]
+        active = resume_active_jobs(candidate_keys)
+        with database.session() as session:
+            resumed = resume_message_jobs(
+                session, candidate_keys, active_keys=active
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        return jsonify({"resumed": 0, "error": str(exc)}), 503
+    return jsonify({"resumed": len(resumed), "task_keys": resumed})
 
 
 @_flask_app.route("/api/history")
@@ -723,6 +840,14 @@ def api_download_state():
         set_download_state(DownloadState.Downloading)
     else:
         return jsonify({"error": "state must be pause or continue"}), 400
+    try:
+        database = get_database()
+        with database.session() as session:
+            set_runtime_state(
+                session, "download_state", get_download_state().name
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        _log.warning("persist download state failed: %s", exc)
     return jsonify({"state": get_download_state().name})
 
 

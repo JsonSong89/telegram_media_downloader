@@ -170,6 +170,7 @@ class TaskNode:
         self.client = None
         self.upload_success_count: int = 0
         self.is_stop_transmission = False
+        self.paused_ids: set = set()
         self.media_group_ids: dict = {}
         self.media_group_ids_lock: Lock = Lock()
         self.download_status: dict = {}
@@ -377,6 +378,7 @@ class Application:
         self.app_data_file: str = app_data_file
         self.application_name: str = application_name
         self.download_filter = Filter()
+        self.bot_download_filter: str = ""
         self.is_running = True
 
         self.total_download_task = 0
@@ -410,7 +412,7 @@ class Application:
         self.web_port: int = 5000
         self.max_download_task: int = 5
         self.language = Language.EN
-        self.after_upload_telegram_delete: bool = True
+        self.after_upload_telegram_delete: bool = False
         self.web_login_secret: str = ""
         self.debug_web: bool = False
         self.log_level: str = "INFO"
@@ -441,6 +443,35 @@ class Application:
         self.executor = ThreadPoolExecutor(
             min(32, (os.cpu_count() or 0) + 4), thread_name_prefix="multi_task"
         )
+
+    def _checked_filter(self, expression, name: str) -> str:
+        """Validate and normalize a filter expression; return empty on invalid."""
+        if expression is None:
+            return ""
+        if not isinstance(expression, str):
+            logger.warning(f"{name} must be a string, ignored")
+            return ""
+        expression = replace_date_time(expression)
+        if not expression:
+            return ""
+        probe = Filter()
+        probe.set_meta_data(
+            MetaData(
+                datetime(2022, 8, 5, 14, 35, 12),  # type: ignore[arg-type]
+                0,
+                "",
+                0,
+                0,
+                0,
+                "",
+                0,
+            )
+        )
+        valid, err = probe.check_filter(expression)
+        if not valid:
+            logger.warning(f"Invalid {name}: {err}")
+            return ""
+        return str(expression)
 
     # pylint: disable = R0915
     def assign_config(self, _config: dict) -> bool:
@@ -605,6 +636,10 @@ class Application:
             except ValueError:
                 pass
 
+        self.bot_download_filter = self._checked_filter(
+            _config.get("bot_download_filter"), "bot_download_filter"
+        )
+
         if _config.get("chat"):
             chat = _config["chat"]
             for item in chat:
@@ -615,7 +650,9 @@ class Application:
                     ].last_read_message_id = item.get("last_read_message_id", 0)
                     self.chat_download_config[
                         item["chat_id"]
-                    ].download_filter = item.get("download_filter", "")
+                    ].download_filter = self._checked_filter(
+                        item.get("download_filter", ""), "download_filter"
+                    )
                     self.chat_download_config[
                         item["chat_id"]
                     ].upload_telegram_chat_id = item.get(

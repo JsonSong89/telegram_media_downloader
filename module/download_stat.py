@@ -83,7 +83,10 @@ async def update_download_status(
 
     chat_id = node.chat_id
 
-    while get_download_state() == DownloadState.StopDownload:
+    while (
+        get_download_state() is DownloadState.StopDownload
+        or message_id in node.paused_ids
+    ):
         if node.is_stop_transmission:
             client.stop_transmission()
         await asyncio.sleep(1)

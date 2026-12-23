@@ -220,6 +220,65 @@ def retry_scheduled_message_jobs(
     return requeued
 
 
+def pause_message_jobs(
+    session: Session, task_keys: Optional[List[str]] = None
+) -> List[str]:
+    """Move pending/running download_message jobs to paused."""
+    session.flush()
+    stmt = select(Task).where(
+        Task.task_type == "download_message",
+        Task.status.in_(["pending", "running"]),
+    )
+    if task_keys is not None:
+        if not task_keys:
+            return []
+        stmt = stmt.where(Task.task_key.in_(task_keys))
+    rows = list(
+        session.scalars(stmt.order_by(Task.created_at.asc(), Task.id.asc())).all()
+    )
+    now = utcnow()
+    keys: List[str] = []
+    for row in rows:
+        row.status = "paused"
+        row.updated_at = now
+        if row.task_key:
+            keys.append(row.task_key)
+    session.flush()
+    return keys
+
+
+def resume_message_jobs(
+    session: Session,
+    task_keys: Optional[List[str]] = None,
+    active_keys: Optional[set] = None,
+) -> List[str]:
+    """Resume paused jobs: active ones go back to running, rest to pending."""
+    session.flush()
+    stmt = select(Task).where(
+        Task.task_type == "download_message",
+        Task.status == "paused",
+    )
+    if task_keys is not None:
+        if not task_keys:
+            return []
+        stmt = stmt.where(Task.task_key.in_(task_keys))
+    rows = list(
+        session.scalars(stmt.order_by(Task.created_at.asc(), Task.id.asc())).all()
+    )
+    active = active_keys or set()
+    now = utcnow()
+    keys: List[str] = []
+    for row in rows:
+        row.status = "running" if row.task_key in active else "pending"
+        row.next_retry_at = None
+        row.finished_at = None
+        row.updated_at = now
+        if row.task_key:
+            keys.append(row.task_key)
+    session.flush()
+    return keys
+
+
 def get_task_retry_count(session: Session, task_key: str) -> Optional[int]:
     """Return persisted retry_count for a task_key, or None if missing."""
     session.flush()

@@ -191,6 +191,56 @@ class WebApiTestCase(unittest.TestCase):
             self.assertIsNone(row.error)
             self.assertIsNone(row.error_type)
 
+    def test_task_pause_resume_detail_and_runtime_state(self):
+        with self.database.session() as session:
+            session.add(
+                Task(
+                    task_key="msg:123:7",
+                    task_type="download_message",
+                    chat_id=123,
+                    status="running",
+                    payload={"message_id": 7, "chat_id": 123},
+                )
+            )
+            session.add(
+                Task(
+                    task_key="msg:123:8",
+                    task_type="download_message",
+                    chat_id=123,
+                    status="pending",
+                )
+            )
+        resp = self.client.post("/api/tasks/pause", json={})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post(
+            "/api/tasks/pause", json={"task_keys": ["msg:123:7"]}
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["paused"], 1)
+        resp = self.client.get("/api/tasks/detail?task_key=msg:123:7")
+        self.assertEqual(resp.status_code, 200)
+        detail = resp.get_json()
+        self.assertEqual(detail["status"], "paused")
+        self.assertEqual(detail["payload"]["message_id"], 7)
+        resp = self.client.post(
+            "/api/tasks/resume", json={"task_keys": ["msg:123:7"]}
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["resumed"], 1)
+        with self.database.session() as session:
+            row = session.query(Task).filter_by(task_key="msg:123:7").one()
+            self.assertEqual(row.status, "pending")
+        resp = self.client.post("/api/download-state", json={"state": "pause"})
+        self.assertEqual(resp.status_code, 200)
+        with self.database.session() as session:
+            from module.repository import get_runtime_state
+
+            self.assertEqual(
+                get_runtime_state(session, "download_state"),
+                DownloadState.StopDownload.name,
+            )
+        self.client.post("/api/download-state", json={"state": "continue"})
+
     def test_concurrency_update(self):
         self.app.config_file = ""
         resp = self.client.post("/api/concurrency", json={"value": 3})

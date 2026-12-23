@@ -50,6 +50,7 @@ type TaskItem = {
   failed_count: number | null;
   skipped_count: number | null;
   error: string | null;
+  payload?: Record<string, unknown> | null;
   error_type: string | null;
   retry_count: number | null;
   next_retry_at: string | null;
@@ -350,6 +351,71 @@ export default function App() {
       await Promise.all([refreshTasks(), loadFailedTasks(), refreshLive()]);
     } catch (e) {
       setError(String(e));
+    }
+  };
+
+  const setTaskPaused = async (taskKey: string, paused: boolean) => {
+    setNotice("");
+    setError("");
+    try {
+      const res = await apiPost<{
+        paused?: number;
+        resumed?: number;
+        error?: string;
+      }>(paused ? "/api/tasks/pause" : "/api/tasks/resume", {
+        task_keys: [taskKey],
+      });
+      if (res.error) {
+        setError(res.error);
+        return;
+      }
+      setNotice(paused ? `已暂停任务 ${taskKey}` : `已继续任务 ${taskKey}`);
+      await Promise.all([refreshTasks(), refreshLive()]);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const setAllTasksPaused = async (paused: boolean) => {
+    setNotice("");
+    setError("");
+    try {
+      const res = await apiPost<{
+        paused?: number;
+        resumed?: number;
+        error?: string;
+      }>(paused ? "/api/tasks/pause" : "/api/tasks/resume", {
+        all: true,
+      });
+      if (res.error) {
+        setError(res.error);
+        return;
+      }
+      setNotice(
+        paused
+          ? `已暂停 ${res.paused ?? 0} 个任务`
+          : `已继续 ${res.resumed ?? 0} 个任务`,
+      );
+      await Promise.all([refreshTasks(), refreshLive()]);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const openTaskDetail = async (task: TaskItem) => {
+    if (!task.task_key) return;
+    setDetailTitle(`任务 ${task.task_key} 详情`);
+    setDetail(null);
+    setDetailLoading(true);
+    try {
+      const res = await apiGet<Record<string, unknown>>(
+        `/api/tasks/detail?task_key=${encodeURIComponent(task.task_key)}`,
+      );
+      setDetail(res);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setDetailLoading(false);
     }
   };
 
@@ -1138,7 +1204,7 @@ export default function App() {
               <div className="empty">暂无失败任务</div>
             )}
             <h3>全部任务</h3>
-            <div className="toolbar">
+            <div className="toolbar task-toolbar">
               <select
                 className="select"
                 value={taskStatusFilter}
@@ -1147,6 +1213,7 @@ export default function App() {
                 <option value="">全部状态</option>
                 <option value="running">进行中</option>
                 <option value="pending">等待中</option>
+                <option value="paused">已暂停</option>
                 <option value="success">成功</option>
                 <option value="failed">失败</option>
                 <option value="skipped">已跳过</option>
@@ -1160,61 +1227,104 @@ export default function App() {
               <button className="btn" onClick={refreshTasks}>
                 查询
               </button>
+              <button className="btn" onClick={() => setAllTasksPaused(true)}>
+                暂停全部
+              </button>
+              <button className="btn" onClick={() => setAllTasksPaused(false)}>
+                继续全部
+              </button>
             </div>
             <div className="table-wrap">
-              <table>
+              <table className="tasks-table">
                 <thead>
                   <tr>
-                    <th>ID</th>
+                    <th className="col-secondary">ID</th>
                     <th>任务键</th>
-                    <th>类型</th>
-                    <th>频道</th>
+                    <th className="col-secondary">类型</th>
+                    <th className="col-secondary">频道</th>
                     <th>状态</th>
-                    <th>总数</th>
-                    <th>成功</th>
-                    <th>失败</th>
-                    <th>跳过</th>
-                    <th>重试</th>
-                    <th>下次重试</th>
-                    <th>错误</th>
-                    <th>创建时间</th>
+                    <th className="col-secondary">总数</th>
+                    <th className="col-secondary">成功</th>
+                    <th className="col-secondary">失败</th>
+                    <th className="col-secondary">跳过</th>
+                    <th className="col-secondary">重试</th>
+                    <th className="col-secondary">下次重试</th>
+                    <th className="col-secondary">错误</th>
+                    <th className="col-secondary">创建时间</th>
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {tasks.map((t) => (
                     <tr key={t.id}>
-                      <td>{t.id}</td>
+                      <td className="col-secondary">{t.id}</td>
                       <td>{t.task_key ?? "-"}</td>
-                      <td>{t.task_type}</td>
-                      <td>{t.chat_id}</td>
+                      <td className="col-secondary">{t.task_type}</td>
+                      <td className="col-secondary">{t.chat_id}</td>
                       <td>
                         <StatusBadge status={t.status} />
                       </td>
-                      <td>{t.total_count ?? "-"}</td>
-                      <td>{t.success_count ?? "-"}</td>
-                      <td>{t.failed_count ?? "-"}</td>
-                      <td>{t.skipped_count ?? "-"}</td>
-                      <td>{t.retry_count ?? 0}</td>
-                      <td>{t.next_retry_at ? formatTime(t.next_retry_at) : "-"}</td>
-                      <td className="filename" title={t.error ?? ""}>
+                      <td className="col-secondary">{t.total_count ?? "-"}</td>
+                      <td className="col-secondary">{t.success_count ?? "-"}</td>
+                      <td className="col-secondary">{t.failed_count ?? "-"}</td>
+                      <td className="col-secondary">{t.skipped_count ?? "-"}</td>
+                      <td className="col-secondary">{t.retry_count ?? 0}</td>
+                      <td className="col-secondary">
+                        {t.next_retry_at ? formatTime(t.next_retry_at) : "-"}
+                      </td>
+                      <td
+                        className="filename col-secondary"
+                        title={t.error ?? ""}
+                      >
                         {t.error ?? "-"}
                       </td>
-                      <td>{formatTime(t.created_at)}</td>
+                      <td className="col-secondary">{formatTime(t.created_at)}</td>
                       <td>
-                        {t.task_key &&
-                        t.task_type === "download_message" &&
-                        t.status === "pending" &&
-                        t.next_retry_at ? (
-                          <button
-                            className="btn"
-                            onClick={() => retryTaskNow(t.task_key as string)}
-                          >
-                            立即重试
-                          </button>
-                        ) : (
-                          "-"
-                        )}
+                        <div className="row-actions">
+                          {t.task_key && (
+                            <button
+                              className="btn small"
+                              onClick={() => openTaskDetail(t)}
+                            >
+                              详情
+                            </button>
+                          )}
+                          {t.task_key &&
+                          t.task_type === "download_message" &&
+                          (t.status === "pending" || t.status === "running") ? (
+                            <button
+                              className="btn small"
+                              onClick={() =>
+                                setTaskPaused(t.task_key as string, true)
+                              }
+                            >
+                              暂停
+                            </button>
+                          ) : null}
+                          {t.task_key &&
+                          t.task_type === "download_message" &&
+                          t.status === "paused" ? (
+                            <button
+                              className="btn small primary"
+                              onClick={() =>
+                                setTaskPaused(t.task_key as string, false)
+                              }
+                            >
+                              继续
+                            </button>
+                          ) : null}
+                          {t.task_key &&
+                          t.task_type === "download_message" &&
+                          t.status === "pending" &&
+                          t.next_retry_at ? (
+                            <button
+                              className="btn small"
+                              onClick={() => retryTaskNow(t.task_key as string)}
+                            >
+                              立即重试
+                            </button>
+                          ) : null}
+                        </div>
                       </td>
                     </tr>
                   ))}

@@ -4,6 +4,8 @@ import logging
 import os
 import random
 import shutil
+import signal
+import threading
 import time
 from typing import List, Optional, Tuple, Union
 
@@ -18,12 +20,14 @@ from module.bot import start_download_bot, stop_download_bot
 from module.database import DatabaseError, get_database, init_database
 from module.repository import (
     add_fingerprint,
+    get_runtime_state,
     has_fingerprint,
     mark_package_items_downloaded,
     record_download_history,
 )
 from module.notify import notify
 from module.throttle import throttle
+from module.task_control import register_active_job, unregister_active_job
 from module.task_store import (
     claim_pending_message_jobs,
     get_task_retry_count,
@@ -39,6 +43,7 @@ from module.download_stat import (
     DownloadState,
     get_download_state,
     set_download_result_status,
+    set_download_state,
     update_download_status,
 )
 from module.get_chat_history_v2 import get_chat_history_v2
@@ -47,6 +52,7 @@ from module.pyrogram_extension import (
     HookClient,
     fetch_message,
     get_extension,
+    media_extension,
     record_download_status,
     report_bot_download_status,
     reset_media_session,
@@ -97,6 +103,22 @@ logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
 class _PartialMediaInvalidError(OSError):
     """Raised when downloaded/resumed media fails size verification."""
+
+
+class _DownloadStoppedError(Exception):
+    """Raised when a user stops/cancels a download before publication."""
+
+
+_FORMAT_ALIASES = {
+    ("audio", "mpeg"): "mp3",
+    ("audio", "mp4"): "m4a",
+    ("audio", "x-wav"): "wav",
+    ("text", "plain"): "txt",
+    ("video", "quicktime"): "mov",
+    ("video", "x-matroska"): "mkv",
+    ("video", "x-msvideo"): "avi",
+    ("image", "jpeg"): "jpg",
+}
 
 
 def _check_download_finish(media_size: int, download_path: str, ui_file_name: str):
@@ -544,6 +566,47 @@ def _mark_message_job_pending(
         logger.warning(f"重置下载任务为 pending 失败: {exc}")
 
 
+def _mark_message_job_paused(
+    node: TaskNode, message_id: int, error: Optional[str] = None
+) -> None:
+    """Persist a message job as paused."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            update_task_status(
+                session,
+                _message_job_key(node, message_id),
+                "paused",
+                error=error,
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"标记下载任务为 paused 失败: {exc}")
+
+
+async def _wait_if_message_job_paused(
+    node: TaskNode, message_id: int
+) -> bool:
+    """Wait while the persisted job is paused; return False if shutting down."""
+    task_key = _message_job_key(node, message_id)
+    while app.is_running and not node.is_stop_transmission:
+        try:
+            database = get_database()
+        except DatabaseError:
+            return True
+        try:
+            with database.session() as session:
+                status = get_task_status(session, task_key)
+        except Exception:  # pylint: disable=broad-except
+            return True
+        if status != "paused":
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
 def _finish_message_job(
     node: TaskNode,
     message_id: int,
@@ -592,6 +655,23 @@ def _recover_tasks_on_startup() -> None:
         )
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(f"任务恢复失败: {exc}")
+
+
+def _restore_runtime_state() -> None:
+    """Restore persisted runtime flags such as global pause state."""
+    try:
+        database = get_database()
+    except DatabaseError:
+        return
+    try:
+        with database.session() as session:
+            state = get_runtime_state(session, "download_state")
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"读取运行状态失败: {exc}")
+        return
+    if state == DownloadState.StopDownload.name:
+        set_download_state(DownloadState.StopDownload)
+        logger.info("恢复上次暂停状态：下载保持暂停")
 
 
 def _claim_next_pending_job(exclude_keys: Optional[List[str]] = None):
@@ -794,7 +874,9 @@ def _check_timeout(retry: int, _: int):
     return False
 
 
-def _can_download(_type: str, file_formats: dict, file_format: Optional[str]) -> bool:
+def _can_download(
+    _type: str, file_formats: dict, file_format: Optional[str], media=None
+) -> bool:
     """
     Check if the given file format can be downloaded.
 
@@ -808,6 +890,8 @@ def _can_download(_type: str, file_formats: dict, file_format: Optional[str]) ->
         media types
     file_format: str
         Format of the current file to be downloaded.
+    media: optional
+        Media object used to inspect the original filename suffix.
 
     Returns
     -------
@@ -815,8 +899,23 @@ def _can_download(_type: str, file_formats: dict, file_format: Optional[str]) ->
         True if the file format can be downloaded else False.
     """
     if _type in ["audio", "document", "video"]:
-        allowed_formats: list = file_formats[_type]
-        if not file_format in allowed_formats and allowed_formats[0] != "all":
+        allowed = {str(item).strip().lower().lstrip(".") for item in file_formats[_type]}
+        if "all" in allowed:
+            return True
+        candidates = set()
+        if file_format:
+            normalized = str(file_format).strip().lower().lstrip(".")
+            candidates.add(normalized)
+            subtype = normalized.split(";", 1)[0].strip()
+            candidates.add(subtype)
+            alias = _FORMAT_ALIASES.get((_type, subtype))
+            if alias:
+                candidates.add(alias)
+        if media is not None:
+            extension = media_extension(media)
+            if extension:
+                candidates.add(extension)
+        if candidates.isdisjoint(allowed):
             return False
     return True
 
@@ -1192,7 +1291,7 @@ async def download_media(
             if app.hide_file_name:
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
 
-            if _can_download(_type, file_formats, file_format):
+            if _can_download(_type, file_formats, file_format, _media):
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
                     if file_size and (not media_size or file_size == media_size):
@@ -1273,8 +1372,12 @@ async def download_media(
                 )
 
             if temp_download_path and isinstance(temp_download_path, str):
+                if node.is_stop_transmission:
+                    raise _DownloadStoppedError()
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
                 await asyncio.sleep(0.5)
+                if node.is_stop_transmission:
+                    raise _DownloadStoppedError()
                 _move_to_download_path(temp_download_path, file_name)
                 _set_node_error(node, message_id, None)
                 return DownloadStatus.SuccessDownload, file_name
@@ -1371,6 +1474,10 @@ async def download_media(
             _set_node_error(node, message_id, f"FloodWait {wait_err.value}s")
             logger.warning("Message[{}]: FlowWait {}", message.id, wait_err.value)
             break
+        except (pyrogram.StopTransmission, _DownloadStoppedError):
+            _set_node_error(node, message_id, "stopped by user")
+            logger.info(f"Message[{message.id}]: download stopped before publication")
+            break
         except OSError as os_err:
             _set_node_error(node, message_id, f"OSError: {os_err}")
             if _is_session_error(os_err) or retry_index >= 1:
@@ -1453,6 +1560,7 @@ async def worker(client: pyrogram.client.Client):
     while app.is_running:
         item = None
         counted = False
+        active_key = None
         try:
             item = await queue.get()
             _processing_count += 1
@@ -1471,6 +1579,11 @@ async def worker(client: pyrogram.client.Client):
 
             task_key = _message_job_key(node, message.id)
             _direct_queued_keys.discard(task_key)
+            register_active_job(task_key, node, message.id)
+            active_key = task_key
+            if not await _wait_if_message_job_paused(node, message.id):
+                item = None
+                continue
             _mark_message_job_running(node, message.id)
 
             if node.is_stop_transmission:
@@ -1481,6 +1594,7 @@ async def worker(client: pyrogram.client.Client):
                     message.id,
                     DownloadStatus.FailedDownload,
                     error="stopped by user",
+                    error_type="permanent",
                 )
                 item = None
                 continue
@@ -1518,9 +1632,12 @@ async def worker(client: pyrogram.client.Client):
                 message = item[0]
                 node = item[1]
                 try:
-                    _mark_message_job_pending(node, message.id, error="")
-                    _direct_queued_keys.add(_message_job_key(node, message.id))
-                    queue.put_nowait(item)
+                    if message.id in node.paused_ids:
+                        _mark_message_job_paused(node, message.id)
+                    else:
+                        _mark_message_job_pending(node, message.id, error="")
+                        _direct_queued_keys.add(_message_job_key(node, message.id))
+                        queue.put_nowait(item)
                     item = None
                 except Exception as cancel_err:  # pylint: disable=broad-except
                     logger.warning(f"回收取消任务失败: {cancel_err}")
@@ -1538,6 +1655,8 @@ async def worker(client: pyrogram.client.Client):
                     logger.warning(f"更新失败任务状态出错: {finish_err}")
                 item = None
         finally:
+            if active_key:
+                unregister_active_job(active_key)
             if counted:
                 _processing_count = max(0, _processing_count - 1)
 
@@ -1657,6 +1776,7 @@ def main():
     try:
         init_database(app.mysql_config)
         _recover_tasks_on_startup()
+        _restore_runtime_state()
     except DatabaseError as exc:
         logger.error(f"数据库不可用，启动中止：{exc}")
         raise SystemExit(1) from exc
@@ -1670,9 +1790,28 @@ def main():
         start_timeout=app.start_timeout,
         no_updates=False,
     )
+    sigterm_installed = False
     try:
         app.pre_run()
         init_web(app)
+
+        def _request_stop(signum=None, _frame=None):
+            logger.info(f"收到信号 {signum}，准备优雅退出...")
+            app.restart_program = True
+            app.is_running = False
+
+        if (
+            os.name == "posix"
+            and threading.current_thread() is threading.main_thread()
+        ):
+            try:
+                app.loop.add_signal_handler(
+                    signal.SIGTERM,
+                    lambda: _request_stop(signal.SIGTERM, None),
+                )
+                sigterm_installed = True
+            except (NotImplementedError, RuntimeError) as sig_err:
+                logger.warning(f"安装 SIGTERM 处理失败: {sig_err}")
 
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
@@ -1718,13 +1857,31 @@ def main():
         logger.exception("{}", e)
     finally:
         app.is_running = False
+        if sigterm_installed:
+            try:
+                app.loop.remove_signal_handler(signal.SIGTERM)
+            except Exception:  # pylint: disable=broad-except
+                pass
         if app.bot_token:
             app.loop.run_until_complete(stop_download_bot())
-        app.loop.run_until_complete(stop_server(client))
         for task in tasks:
             task.cancel()
         if pending_task:
             pending_task.cancel()
+        pending = [task for task in tasks if task is not None]
+        if pending_task:
+            pending.append(pending_task)
+        if pending:
+            try:
+                app.loop.run_until_complete(
+                    asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=10,
+                    )
+                )
+            except Exception as stop_err:  # pylint: disable=broad-except
+                logger.warning(f"等待后台任务退出异常: {stop_err}")
+        app.loop.run_until_complete(stop_server(client))
         logger.info(_t("Stopped!"))
         # check_for_updates(app.proxy)
         logger.info(f"{_t('update config')}......")

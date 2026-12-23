@@ -1120,6 +1120,60 @@ class MediaDownloaderTestCase(unittest.TestCase):
             with open(result_path, "rb") as fh:
                 self.assertEqual(fh.read(), data)
 
+    def test_download_media_stopped_does_not_publish(self):
+        rest_app(MOCK_CONF)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.save_path = tmpdir
+            app.temp_save_path = os.path.join(tmpdir, "temp")
+            node = TaskNode(chat_id=-123)
+            message = MockMessage(
+                id=503,
+                media=True,
+                video=MockVideo(
+                    file_name="stopped.mp4",
+                    mime_type="video/mp4",
+                    file_size=12,
+                ),
+            )
+            data = b"abcdefghijkl"
+
+            class StopClient:
+                async def get_file(
+                    self, file_id, file_size, limit=0, offset=0, **kwargs
+                ):
+                    yield data[:4]
+                    node.is_stop_transmission = True
+                    yield data[4:]
+
+            async def noop_progress(*args, **kwargs):
+                return None
+
+            with mock.patch.object(
+                media_downloader, "CHUNK_SIZE", new=4
+            ), mock.patch.object(
+                media_downloader.FileId,
+                "decode",
+                side_effect=lambda fid: mock.MagicMock(file_id=fid),
+            ), mock.patch(
+                "media_downloader.update_download_status",
+                new=noop_progress,
+            ):
+                status, result_path = self.loop.run_until_complete(
+                    download_media(
+                        StopClient(),
+                        message,
+                        ["video"],
+                        {"video": ["all"]},
+                        node,
+                    )
+                )
+            self.assertEqual(status, DownloadStatus.FailedDownload)
+            self.assertIsNone(result_path)
+            self.assertFalse(
+                os.path.exists(os.path.join(tmpdir, "-123", "0", "503 - stopped.mp4"))
+            )
+            self.assertIn("stopped by user", media_downloader._get_node_error(node, 503))
+
     @mock.patch("media_downloader._mark_message_job_pending")
     @mock.patch("media_downloader.logger")
     def test_worker_cancel_requeues_current_job(
@@ -1338,6 +1392,20 @@ class MediaDownloaderTestCase(unittest.TestCase):
 
         result3 = _can_download("document", file_formats, "epub")
         self.assertEqual(result3, True)
+
+        text_formats = {"document": ["txt"]}
+        media = mock.MagicMock(file_name="readme", mime_type="text/plain")
+        self.assertEqual(
+            _can_download("document", text_formats, "plain", media), True
+        )
+        media_txt = mock.MagicMock(file_name="readme.TXT", mime_type="text/plain")
+        self.assertEqual(
+            _can_download("document", text_formats, "plain", media_txt), True
+        )
+        media_pdf = mock.MagicMock(file_name="readme.pdf", mime_type="application/pdf")
+        self.assertEqual(
+            _can_download("document", text_formats, "pdf", media_pdf), False
+        )
 
     def test_is_exist(self):
         this_dir = os.path.dirname(os.path.abspath(__file__))

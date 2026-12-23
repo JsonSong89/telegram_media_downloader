@@ -11,7 +11,9 @@ from module.models import Task
 from module.task_store import (
     claim_pending_message_jobs,
     get_task_retry_count,
+    pause_message_jobs,
     requeue_failed_message_jobs,
+    resume_message_jobs,
     reset_interrupted_tasks,
     retry_scheduled_message_jobs,
     schedule_task_retry,
@@ -237,6 +239,47 @@ class TaskStoreTestCase(unittest.TestCase):
             self.assertIsNone(row.error_type)
             self.assertIsNone(row.next_retry_at)
             self.assertEqual(get_task_retry_count(session, "msg:1:22"), 0)
+
+    def test_pause_and_resume_message_jobs(self):
+        with self.database.session() as session:
+            upsert_task(
+                session,
+                task_key="msg:1:31",
+                task_type="download_message",
+                chat_id=1,
+                status="pending",
+            )
+            upsert_task(
+                session,
+                task_key="msg:1:32",
+                task_type="download_message",
+                chat_id=1,
+                status="running",
+            )
+        with self.database.session() as session:
+            paused = pause_message_jobs(session, ["msg:1:31"])
+            self.assertEqual(paused, ["msg:1:31"])
+        with self.database.session() as session:
+            self.assertEqual(claim_pending_message_jobs(session, limit=10), [])
+            row = session.query(Task).filter_by(task_key="msg:1:31").one()
+            self.assertEqual(row.status, "paused")
+        with self.database.session() as session:
+            resumed = resume_message_jobs(
+                session, ["msg:1:31"], active_keys=set()
+            )
+            self.assertEqual(resumed, ["msg:1:31"])
+        with self.database.session() as session:
+            row = session.query(Task).filter_by(task_key="msg:1:31").one()
+            self.assertEqual(row.status, "pending")
+        with self.database.session() as session:
+            paused = pause_message_jobs(session, ["msg:1:32"])
+            self.assertEqual(paused, ["msg:1:32"])
+            resumed = resume_message_jobs(
+                session, ["msg:1:32"], active_keys={"msg:1:32"}
+            )
+            self.assertEqual(resumed, ["msg:1:32"])
+            row = session.query(Task).filter_by(task_key="msg:1:32").one()
+            self.assertEqual(row.status, "running")
 
     def test_task_node_payload_roundtrip(self):
         node = TaskNode(

@@ -288,6 +288,25 @@ td.filename {
   color: var(--text-muted);
 }
 
+.badge.paused {
+  color: var(--orange);
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.task-toolbar {
+  position: sticky;
+  top: 57px;
+  z-index: 5;
+  background: var(--bg-elev);
+  padding: 6px 0;
+}
+
 .badge.downloading,
 .badge.running,
 .badge.pending {
@@ -501,6 +520,28 @@ td.filename {
   .table-wrap table {
     width: max-content;
     min-width: 720px;
+  }
+
+  .tasks-table .col-secondary {
+    display: none;
+  }
+
+  .table-wrap table.tasks-table {
+    width: 100%;
+    min-width: 420px;
+  }
+
+  .task-toolbar {
+    top: 0;
+  }
+
+  .row-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .row-actions .btn.small {
+    width: 100%;
   }
 
   th,

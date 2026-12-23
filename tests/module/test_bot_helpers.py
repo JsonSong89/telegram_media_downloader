@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import module.bot as bot_module
-from module.app import TaskNode, TaskType
+from module.app import ChatDownloadConfig, TaskNode, TaskType
 
 
 class CaptionHelperTestCase(unittest.TestCase):
@@ -91,3 +91,31 @@ class DownloadFinishCheckTestCase(unittest.TestCase):
                 with self.assertRaises(Exception):
                     _check_download_finish(10, "/tmp/f.mp4", "f.mp4")
                 replace_mock.assert_called_with("/tmp/f.mp4", "/tmp/f.mp4.bak")
+
+
+class BotDownloadFilterTestCase(unittest.TestCase):
+    def test_download_rule_combines_bot_channel_and_command_filters(self):
+        download_bot = bot_module.DownloadBot()
+        channel_rule = ChatDownloadConfig()
+        channel_rule.download_filter = "file_size <= 50MB"
+        download_bot.app = SimpleNamespace(
+            bot_download_filter="file_size <= 100MB",
+            chat_download_config={"@mychan": channel_rule},
+        )
+        source = SimpleNamespace(id=-100123, username="mychan")
+        rule = download_bot.download_rule(
+            source, None, "media_type == 'video'"
+        )
+        self.assertIn("file_size <= 100MB", rule.download_filter)
+        self.assertIn("file_size <= 50MB", rule.download_filter)
+        self.assertIn("media_type == 'video'", rule.download_filter)
+
+    def test_can_stop_requires_allowed_user(self):
+        bot_module._bot.is_running = True  # pylint: disable=protected-access
+        bot_module._bot.allowed_user_ids = [42]  # pylint: disable=protected-access
+        self.assertTrue(
+            bot_module._can_stop(42, TaskType.Download)  # pylint: disable=protected-access
+        )
+        self.assertFalse(
+            bot_module._can_stop(7, TaskType.Download)  # pylint: disable=protected-access
+        )

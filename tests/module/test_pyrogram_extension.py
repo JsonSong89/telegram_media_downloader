@@ -4,9 +4,12 @@ import asyncio
 import unittest
 from unittest import mock
 
+from types import SimpleNamespace
+
 from module.pyrogram_extension import (
     HookClient,
     HookSession,
+    media_extension,
     reset_media_session,
 )
 
@@ -69,3 +72,9 @@ class HookClientTestCase(unittest.TestCase):
             self.assertIn(4, client.media_sessions)
         finally:
             loop.close()
+
+    def test_media_extension_plain_text(self):
+        media = SimpleNamespace(file_name="notes", mime_type="text/plain; charset=utf-8")
+        self.assertEqual(media_extension(media), "txt")
+        media2 = SimpleNamespace(file_name="readme.TXT", mime_type="text/plain")
+        self.assertEqual(media_extension(media2), "txt")

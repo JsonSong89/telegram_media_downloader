@@ -214,6 +214,29 @@ def get_extension(file_id: str, mime_type: str, dot: bool = True) -> str:
     return extension
 
 
+def filename_extension(media) -> str:
+    """Return the lower-case suffix Telegram supplied for a media object."""
+    name = getattr(media, "file_name", None)
+    if not isinstance(name, str):
+        return ""
+    return os.path.splitext(name)[1][1:].strip().lower()
+
+
+def media_extension(media) -> str:
+    """Resolve media extension from original filename, MIME, then file id."""
+    suffix = filename_extension(media)
+    if suffix:
+        return suffix
+    mime = getattr(media, "mime_type", None) or ""
+    bare_mime = mime.partition(";")[0].strip().lower()
+    if bare_mime == "text/plain":
+        return "txt"
+    inferred = get_extension(
+        getattr(media, "file_id", ""), bare_mime, False
+    )
+    return str(inferred).lstrip(".").lower()
+
+
 async def send_message_by_language(
     client: pyrogram.client.Client,
     language: Language,
@@ -1344,9 +1367,7 @@ def set_meta_data(
     meta_data.media_width = getattr(media_obj, "width", None)
     meta_data.media_height = getattr(media_obj, "height", None)
     meta_data.media_duration = getattr(media_obj, "duration", None)
-    meta_data.file_extension = get_extension(
-        media_obj.file_id, getattr(media_obj, "mime_type", ""), False
-    )
+    meta_data.file_extension = media_extension(media_obj)
 
 
 async def parse_link(client: pyrogram.Client, link_str: str):

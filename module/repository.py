@@ -13,6 +13,7 @@ from module.models import (
     MediaFingerprint,
     Package,
     PackageItem,
+    RuntimeState,
     ScanState,
 )
 
@@ -660,3 +661,25 @@ def match_keyword_rules(title: str, rules) -> bool:
             continue
         return True
     return False
+
+
+def get_runtime_state(
+    session: Session, key: str, default: Optional[str] = None
+) -> Optional[str]:
+    """Read a runtime state value by key."""
+    row = session.get(RuntimeState, key)
+    if row is None or row.value is None:
+        return default
+    return row.value
+
+
+def set_runtime_state(session: Session, key: str, value: str) -> None:
+    """Upsert a runtime state value."""
+    row = session.get(RuntimeState, key)
+    if row is None:
+        row = RuntimeState(key=key, value=value)
+        session.add(row)
+    else:
+        row.value = value
+        row.updated_at = _utcnow()
+    session.flush()

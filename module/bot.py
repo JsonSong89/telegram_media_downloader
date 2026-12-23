@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 from datetime import datetime
 from typing import Callable, List, Union
 
@@ -170,6 +171,29 @@ class DownloadBot:
                 if value.is_running and value.is_finish():
                     self.remove_task_node(key)
             await asyncio.sleep(3)
+
+    def download_rule(self, source=None, link_peer=None, command_filter=None):
+        """Combine bot/channel/command download filters for a Bot request."""
+        filters = [getattr(self.app, "bot_download_filter", "")]
+        if source is not None:
+            peers = set()
+            for peer in (
+                getattr(source, "id", None),
+                getattr(source, "username", None),
+                link_peer,
+            ):
+                if peer is not None:
+                    peers.add(_peer_key(peer))
+            peers.discard("")
+            for peer, rule in self.app.chat_download_config.items():
+                if _peer_key(peer) in peers and rule.download_filter:
+                    filters.append(rule.download_filter)
+        filters.append(command_filter)
+        rule = ChatDownloadConfig()
+        rule.download_filter = " && ".join(
+            f"({expr})" for expr in filters if expr
+        )
+        return rule
 
     def assign_config(self, _config: dict):
         """assign config from str.
@@ -934,14 +958,82 @@ async def remove_replace_advertisement_filter(
         return
 
 
+def _peer_key(value) -> str:
+    """Normalize a chat id or username for filter-rule matching."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.startswith("@"):
+        text = text[1:]
+    return text.lower()
+
+
+async def _direct_metadata(
+    download_bot: DownloadBot,
+    message: pyrogram.types.Message,
+    rule: ChatDownloadConfig,
+    *,
+    from_link: bool,
+    chat_id=None,
+) -> MetaData:
+    """Build filter metadata using original post info and album caption."""
+    caption = getattr(message, "caption", None)
+    if (
+        from_link
+        and not caption
+        and getattr(message, "media_group_id", None)
+        and "caption" in (rule.download_filter or "")
+        and download_bot.client is not None
+    ):
+        try:
+            album = await download_bot.client.get_media_group(
+                chat_id or getattr(getattr(message, "chat", None), "id", None),
+                message.id,
+            )
+            for item in album or []:
+                if getattr(item, "caption", None):
+                    caption = item.caption
+                    break
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.debug(f"读取相册 caption 失败: {exc}")
+    metadata = MetaData()
+    set_meta_data(
+        metadata, message, validate_title(caption) if caption else None
+    )
+    if not from_link and getattr(message, "forward_from_chat", None):
+        metadata.message_id = getattr(message, "forward_from_message_id", None)
+        metadata.message_date = getattr(message, "forward_date", None)
+    return metadata
+
+
 async def direct_download(
     download_bot: DownloadBot,
     chat_id: Union[str, int],
     message: pyrogram.types.Message,
     download_message: pyrogram.types.Message,
     client: pyrogram.Client = None,
+    *,
+    source=None,
+    link_peer=None,
 ):
     """Direct Download"""
+
+    rule = download_bot.download_rule(source, link_peer)
+    if rule.download_filter:
+        metadata = await _direct_metadata(
+            download_bot,
+            download_message,
+            rule,
+            from_link=link_peer is not None,
+            chat_id=chat_id,
+        )
+        if not download_bot.app.exec_filter(rule, metadata):
+            await download_bot.bot.send_message(
+                message.from_user.id,
+                _t("Skipped by download filter"),
+                reply_to_message_id=message.id,
+            )
+            return
 
     replay_message = "Direct download..."
     last_reply_message = await download_bot.bot.send_message(
@@ -985,7 +1077,17 @@ async def download_forward_media(
     """
 
     if message.media and getattr(message, message.media.value):
-        await direct_download(_bot, message.from_user.id, message, message, client)
+        source = getattr(message, "forward_from_chat", None) or getattr(
+            message, "forward_from", None
+        )
+        await direct_download(
+            _bot,
+            message.from_user.id,
+            message,
+            message,
+            client,
+            source=source,
+        )
         return
 
     await client.send_message(
@@ -1032,7 +1134,14 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
                 _bot.client.get_messages, args=(chat_id, message_id)
             )
             if download_message:
-                await direct_download(_bot, entity.id, message, download_message)
+                await direct_download(
+                    _bot,
+                    entity.id,
+                    message,
+                    download_message,
+                    source=entity,
+                    link_peer=chat_id,
+                )
             else:
                 client.send_message(
                     message.from_user.id,
@@ -1106,9 +1215,10 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
         if entity:
             chat_title = entity.title
             reply_message = f"from {chat_title} "
-            chat_download_config = ChatDownloadConfig()
+            chat_download_config = _bot.download_rule(
+                entity, chat_id, download_filter
+            )
             chat_download_config.last_read_message_id = start_offset_id
-            chat_download_config.download_filter = download_filter
             reply_message += (
                 f"download message id = {start_offset_id} - {end_offset_id} !"
             )
@@ -1569,6 +1679,18 @@ async def stop(client: pyrogram.Client, message: pyrogram.types.Message):
     )
 
 
+CALLBACK_TIMEOUT = 2.0
+
+
+def _can_stop(caller, task_type: TaskType) -> bool:
+    """Only authorized live tasks may be stopped."""
+    return (
+        bool(_bot.is_running)
+        and caller in _bot.allowed_user_ids
+        and task_type in (TaskType.Download, TaskType.Forward, TaskType.ListenForward)
+    )
+
+
 async def stop_task(
     client: pyrogram.Client,
     query: pyrogram.types.CallbackQuery,
@@ -1637,10 +1759,25 @@ async def on_query_handler(
         None
     """
 
+    if not query.data:
+        return
     for it in QueryHandler:
         queryHandler = QueryHandlerStr.get_str(it.value)
-        if queryHandler in query.data:
-            await stop_task(client, query, queryHandler, TaskType(it.value))
+        if not re.fullmatch(rf"{queryHandler}(?: task (?:all|[0-9]+))?", query.data):
+            continue
+        task_type = TaskType(it.value)
+        if not _can_stop(query.from_user.id, task_type):
+            return
+        try:
+            async with asyncio.timeout(CALLBACK_TIMEOUT):
+                await query.answer()
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"Stop callback answer failed: {exc}")
+        try:
+            await stop_task(client, query, queryHandler, task_type)
+        except pyrogram.errors.MessageNotModified:
+            pass
+        return
 
 
 async def forward_to_comments(client: pyrogram.Client, message: pyrogram.types.Message):

@@ -129,6 +129,18 @@ class MediaFingerprint(Base):
     )
 
 
+class RuntimeState(Base):
+    """Small key/value runtime state persisted across restarts."""
+
+    __tablename__ = "runtime_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class ChatProgress(Base):
     """Per-chat dynamic progress moved out of data.yaml."""
 
